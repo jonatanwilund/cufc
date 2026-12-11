@@ -42,21 +42,14 @@ cufc_invert_nodal_blocks_b{B}(
 
     {ctype} A[{B}][{B}];
     {ctype} Inv[{B}][{B}];
-    {ctype} diag_orig[{B}];
-    {ctype} diag_scale = {zero};
     #pragma unroll
     for (int r = 0; r < {B}; ++r) {{
-        diag_orig[r] = blk[r * {B} + r];
-        const {ctype} ad = {fabs_fn}(diag_orig[r]);
-        if (ad > diag_scale) diag_scale = ad;
         #pragma unroll
         for (int c = 0; c < {B}; ++c) {{
             A[r][c] = blk[r * {B} + c];
             Inv[r][c] = (r == c) ? {one} : {zero};
         }}
     }}
-    const {ctype} piv_tol = (diag_scale * static_cast<{ctype}>(1e-2) > {eps})
-        ? (diag_scale * static_cast<{ctype}>(1e-2)) : {eps};
 
     // Gauss-Jordan elimination with partial pivoting (handles non-symmetric / indefinite blocks)
     for (int k = 0; k < {B}; ++k) {{
@@ -69,19 +62,11 @@ cufc_invert_nodal_blocks_b{B}(
                 piv = r;
             }}
         }}
-        // Detect singular or sign-flipped (indefinite hyperbolic boundary) Schur pivot:
-        // when original diagonal was non-zero, a pivot that drops below 10% of diag_scale
-        // or flips sign indicates a non-diagonally-dominant boundary block; fall back safely
-        // to exact scalar diagonal scaling for this node.
-        const {ctype} d_k = diag_orig[k];
-        const bool bad_pivot = (max_val < piv_tol)
-            || (piv == k && {fabs_fn}(d_k) > {eps}
-                && (A[k][k] * d_k <= static_cast<{ctype}>(0.1) * d_k * d_k));
-        if (bad_pivot) {{
-            // Near-singular / ill-conditioned block fallback: safe scalar diagonal inverse
+        if (max_val < {eps}) {{
+            // Singular block fallback: safe diagonal inverse
             #pragma unroll
             for (int r = 0; r < {B}; ++r) {{
-                const {ctype} d = diag_orig[r];
+                const {ctype} d = blk[r * {B} + r];
                 const {ctype} inv_d = ({fabs_fn}(d) > {eps}) ? ({one} / d) : {one};
                 #pragma unroll
                 for (int c = 0; c < {B}; ++c) {{

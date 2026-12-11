@@ -266,8 +266,18 @@ def generate_facet_cuda_source(
     ):
         _add_table("c_coord_fdphi", ir.facet_coord_table.derivatives)
 
-    test_needs_val = any(f.deriv_axis is None for f in ir.fluxes)
-    test_needs_grad = any(f.deriv_axis is not None for f in ir.fluxes)
+    is_diag = ir.mode in ("diagonal", "block_diagonal")
+    if is_diag:
+        test_needs_val = any(
+            t.test_deriv_axis is None or t.trial_deriv_axis is None for t in ir.diagonal_terms
+        )
+        test_needs_grad = any(
+            t.test_deriv_axis is not None or t.trial_deriv_axis is not None
+            for t in ir.diagonal_terms
+        )
+    else:
+        test_needs_val = any(f.deriv_axis is None for f in ir.fluxes)
+        test_needs_grad = any(f.deriv_axis is not None for f in ir.fluxes)
     if test_needs_val:
         _add_table("c_test_fphi", ir.facet_test_table.values)
     if test_needs_grad:
@@ -412,40 +422,95 @@ def generate_facet_cuda_source(
     )
     lines.extend(dag_lines)
 
-    # Stage 4 + 5: Integrate & scatter fluxes onto '+' cell (and '-' cell for interior facets)
-    for side in (0, 1) if is_interior else (0,):
-        side_fluxes = [f for f in ir.fluxes if f.side == side]
-        if not side_fluxes:
-            continue
-        cell_v = "cell_m" if side == 1 else "cell_p"
-        lf_v = "lf_m" if side == 1 else "lf_p"
-        q_v = "q_m" if side == 1 else "q"
+    # Stage 4 + 5: Integrate & scatter fluxes or diagonal/block-diagonal terms
+    is_block_diag = ir.mode == "block_diagonal"
+    out_bs = (bs_test * bs_test) if is_block_diag else bs_test
 
-        lines.append(f"        for (int i = 0; i < {n_test}; ++i) {{")
-        lines.append(f"            const int bdof = test_dofmap[{cell_v} * {n_test} + i];")
-        for comp in range(bs_test):
-            c_fluxes = [f for f in side_fluxes if f.component == comp]
-            if not c_fluxes:
+    if is_diag:
+        for side in (0, 1) if is_interior else (0,):
+            side_terms = [t for t in ir.diagonal_terms if t.side == side]
+            if not side_terms:
                 continue
-            lines.append(f"            {ctype} acc_{side}_{comp} = {zero};")
-            for f in c_fluxes:
-                f_expr = expr_map[f.node_id]
-                if f.deriv_axis is None:
-                    b_expr = f"c_test_fphi[({lf_v} * {n_qf} + {q_v}) * {n_test} + i]"
-                else:
-                    b_expr = (
-                        f"c_test_fdphi[(({lf_v} * {tdim} + {f.deriv_axis}) * {n_qf} + {q_v}) "
-                        f"* {n_test} + i]"
+            cell_v = "cell_m" if side == 1 else "cell_p"
+            lf_v = "lf_m" if side == 1 else "lf_p"
+            q_v = "q_m" if side == 1 else "q"
+
+            lines.append(f"        for (int i = 0; i < {n_test}; ++i) {{")
+            lines.append(f"            const int bdof = test_dofmap[{cell_v} * {n_test} + i];")
+            for comp in range(out_bs):
+                c_terms = [t for t in side_terms if t.component == comp]
+                if not c_terms:
+                    continue
+                lines.append(f"            {ctype} acc_{side}_{comp} = {zero};")
+                for t in c_terms:
+                    w_expr = expr_map[t.node_id]
+                    ba = (
+                        f"c_test_fphi[({lf_v} * {n_qf} + {q_v}) * {n_test} + i]"
+                        if t.test_deriv_axis is None
+                        else f"c_test_fdphi[(({lf_v} * {tdim} + {t.test_deriv_axis}) * {n_qf} "
+                        f"+ {q_v}) * {n_test} + i]"
                     )
+                    bb = (
+                        f"c_test_fphi[({lf_v} * {n_qf} + {q_v}) * {n_test} + i]"
+                        if t.trial_deriv_axis is None
+                        else f"c_test_fdphi[(({lf_v} * {tdim} + {t.trial_deriv_axis}) * {n_qf} "
+                        f"+ {q_v}) * {n_test} + i]"
+                    )
+                    lines.append(
+                        f"            acc_{side}_{comp} = fma({w_expr}, ({ba} * {bb}), "
+                        f"acc_{side}_{comp});"
+                    )
+                if is_block_diag:
+                    row_c = comp // bs_test
+                    col_c = comp % bs_test
+                    y_idx = f"bdof * {out_bs} + {comp}"
+                    bc_cond = (
+                        f"has_y_bc && (y_bc_mask[bdof * {bs_test} + {row_c}] "
+                        f"|| y_bc_mask[bdof * {bs_test} + {col_c}])"
+                    )
+                else:
+                    y_idx = f"bdof * {bs_test} + {comp}" if bs_test > 1 else "bdof"
+                    bc_cond = f"has_y_bc && y_bc_mask[{y_idx}]"
                 lines.append(
-                    f"            acc_{side}_{comp} = fma({f_expr}, {b_expr}, acc_{side}_{comp});"
+                    f"            if (!({bc_cond})) "
+                    f"{{ atomicAdd(&y[{y_idx}], acc_{side}_{comp}); }}"
                 )
-            gdof = f"bdof * {bs_test} + {comp}" if bs_test > 1 else "bdof"
-            lines.append(
-                f"            if (!(has_y_bc && y_bc_mask[{gdof}])) "
-                f"{{ atomicAdd(&y[{gdof}], acc_{side}_{comp}); }}"
-            )
-        lines.append("        }")
+            lines.append("        }")
+    else:
+        for side in (0, 1) if is_interior else (0,):
+            side_fluxes = [f for f in ir.fluxes if f.side == side]
+            if not side_fluxes:
+                continue
+            cell_v = "cell_m" if side == 1 else "cell_p"
+            lf_v = "lf_m" if side == 1 else "lf_p"
+            q_v = "q_m" if side == 1 else "q"
+
+            lines.append(f"        for (int i = 0; i < {n_test}; ++i) {{")
+            lines.append(f"            const int bdof = test_dofmap[{cell_v} * {n_test} + i];")
+            for comp in range(bs_test):
+                c_fluxes = [f for f in side_fluxes if f.component == comp]
+                if not c_fluxes:
+                    continue
+                lines.append(f"            {ctype} acc_{side}_{comp} = {zero};")
+                for f in c_fluxes:
+                    f_expr = expr_map[f.node_id]
+                    if f.deriv_axis is None:
+                        b_expr = f"c_test_fphi[({lf_v} * {n_qf} + {q_v}) * {n_test} + i]"
+                    else:
+                        b_expr = (
+                            f"c_test_fdphi[(({lf_v} * {tdim} + {f.deriv_axis}) * {n_qf} + {q_v}) "
+                            f"* {n_test} + i]"
+                        )
+                    lines.append(
+                        f"            acc_{side}_{comp} = fma({f_expr}, {b_expr}, "
+                        f"acc_{side}_{comp});"
+                    )
+                gdof = f"bdof * {bs_test} + {comp}" if bs_test > 1 else "bdof"
+                lines.append(
+                    f"            if (!(has_y_bc && y_bc_mask[{gdof}])) "
+                    f"{{ atomicAdd(&y[{gdof}], acc_{side}_{comp}); }}"
+                )
+            lines.append("        }")
 
     lines.append("    }")
     lines.append("}")

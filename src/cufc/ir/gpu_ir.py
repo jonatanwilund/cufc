@@ -317,7 +317,7 @@ def lower_integral_to_ir(
     geom_flops = _estimate_geometry_flops(geometry, coord_table, n_q)
     d_flops = n_q * estimate_graph_flops(qpoint_graph)
 
-    if form_spec.mode == "diagonal":
+    if form_spec.mode in ("diagonal", "block_diagonal"):
         bt_flops = 3 * n_q * test_table.scalar_num_dofs * len(diagonal_terms)
     else:
         test_needs_val = any(f.deriv_axis is None for f in fluxes)

@@ -283,6 +283,13 @@ class ScalarGraph:
                 return self.literal(abs(na.value))
             return self._intern(OpKind.ABS, (a,), None, (), na.dep)
 
+        if kind == OpKind.COND:
+            cond, t_val, f_val = arg_ids
+            if t_val == f_val:
+                return t_val
+            dep = max(self._nodes[cond].dep, self._nodes[t_val].dep, self._nodes[f_val].dep)
+            return self._intern(OpKind.COND, (cond, t_val, f_val), None, (), dep)
+
         dep = max((self._nodes[i].dep for i in arg_ids), default=DependencyKind.CONSTANT)
         return self._intern(kind, tuple(arg_ids), None, (), dep)
 

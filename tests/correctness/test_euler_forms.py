@@ -345,3 +345,231 @@ def test_snes_state_invalidation_refreshes_pc_diagonal(tmp_path: Path) -> None:
             f"Expected PCJACOBI to refresh diagonal on each Newton step "
             f"(n_newt={n_newt}, diag_calls={diag_calls})."
         )
+
+
+def _extract_ext_and_int_facets(
+    cells: np.ndarray,
+    cell_name: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(exterior_facets, interior_facets)`` for a 2D tri/quad mesh."""
+    if cell_name == "triangle":
+        fverts = ((1, 2), (0, 2), (0, 1))
+    else:
+        fverts = ((0, 1), (0, 2), (1, 3), (2, 3))
+
+    edge_map: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for c_idx in range(cells.shape[0]):
+        for f_id, (v0, v1) in enumerate(fverts):
+            a, b = int(cells[c_idx, v0]), int(cells[c_idx, v1])
+            key = (a, b) if a < b else (b, a)
+            edge_map.setdefault(key, []).append((c_idx, f_id))
+
+    ext: list[tuple[int, int]] = []
+    intr: list[tuple[int, int, int, int]] = []
+    for owners in edge_map.values():
+        if len(owners) == 1:
+            ext.append(owners[0])
+        elif len(owners) == 2:
+            (c0, f0), (c1, f1) = owners
+            intr.append((c0, f0, c1, f1))
+    return (
+        np.array(ext, dtype=np.int32).reshape(-1, 2),
+        np.array(intr, dtype=np.int32).reshape(-1, 4),
+    )
+
+
+@pytest.mark.parametrize("cell_name", ["triangle", "quadrilateral"])
+def test_facet_diagonal_exterior_robin_and_interior_sipg(
+    cell_name: str, tmp_path: Path
+) -> None:
+    """Verify ds (Robin) and dx+dS+ds (SIPG DG1) mode='diagonal' vs exact column probing."""
+    if cell_name == "triangle":
+        coords, cells = _unit_square_triangles(3, 3)
+    else:
+        coords, cells = _unit_square_quads(3, 3)
+    ext_f, int_f = _extract_ext_and_int_facets(cells, cell_name)
+    opts = CompileOptions(cache_dir=tmp_path / "cache")
+
+    # 1. CG1 Robin: dx + ds
+    dom = ufl.Mesh(basix.ufl.element("Lagrange", cell_name, 1, shape=(2,)))
+    V = ufl.FunctionSpace(dom, basix.ufl.element("Lagrange", cell_name, 1))
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    a_rob = ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx + (4.5 * u * v) * ufl.ds
+    op_act = compile_form(a_rob, mode="action", compile_options=opts)
+    op_diag = compile_form(a_rob, mode="diagonal", compile_options=opts)
+    for sub in (op_diag, *op_diag.extra_operators):
+        assert sub.compiled.stats.local_size_bytes == 0
+
+    n_nodes = coords.shape[0]
+    with MeshGPU(coords, cells, cells, num_dofs=n_nodes) as mesh:
+        mesh.set_exterior_facets(ext_f)
+        d = op_diag.apply_numpy(mesh)
+        for i in range(n_nodes):
+            e = np.zeros(n_nodes)
+            e[i] = 1.0
+            col = op_act.apply_numpy(mesh, e)
+            np.testing.assert_allclose(d[i], col[i], rtol=1e-12, atol=1e-12)
+
+    # 2. SIPG DG1: dx + dS + ds (triangle)
+    if cell_name == "triangle":
+        n_cells = cells.shape[0]
+        dg_dm = np.arange(n_cells * 3, dtype=np.int32).reshape(n_cells, 3)
+        n_dg = n_cells * 3
+        V_dg = ufl.FunctionSpace(dom, basix.ufl.element("DG", "triangle", 1))
+        ud, vd = ufl.TrialFunction(V_dg), ufl.TestFunction(V_dg)
+        n = ufl.FacetNormal(dom)
+        gamma = ufl.Constant(dom)
+        a_sipg = (
+            ufl.inner(ufl.grad(ud), ufl.grad(vd)) * ufl.dx
+            - ufl.inner(ufl.avg(ufl.grad(ud)), ufl.jump(vd, n)) * ufl.dS
+            - ufl.inner(ufl.jump(ud, n), ufl.avg(ufl.grad(vd))) * ufl.dS
+            + gamma * ufl.inner(ufl.jump(ud), ufl.jump(vd)) * ufl.dS
+            - ufl.inner(ufl.grad(ud), n) * vd * ufl.ds
+            - ufl.inner(ufl.grad(vd), n) * ud * ufl.ds
+            + gamma * ud * vd * ufl.ds
+        )
+        op_s_act = compile_form(a_sipg, mode="action", compile_options=opts)
+        op_s_diag = compile_form(a_sipg, mode="diagonal", compile_options=opts)
+        for sub in (op_s_diag, *op_s_diag.extra_operators):
+            assert sub.compiled.stats.local_size_bytes == 0
+
+        with MeshGPU(coords, cells, dg_dm, num_dofs=n_dg) as mesh_dg:
+            mesh_dg.set_exterior_facets(ext_f)
+            mesh_dg.set_interior_facets(int_f)
+            d_dg = op_s_diag.apply_numpy(mesh_dg, constants=[40.0])
+            for i in range(0, n_dg, 3):
+                e = np.zeros(n_dg)
+                e[i] = 1.0
+                col = op_s_act.apply_numpy(mesh_dg, e, constants=[40.0])
+                np.testing.assert_allclose(d_dg[i], col[i], rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("cell_name", ["triangle", "quadrilateral"])
+def test_euler_weak_bc_facet_block_diagonal_and_eigenvalues(
+    cell_name: str, tmp_path: Path
+) -> None:
+    """Weak-BC Euler (dx IBP + ds Lax-Friedrichs & slip wall): exact block_diag + positive eigs."""
+    nx, ny = 8, 2
+    if cell_name == "triangle":
+        coords, cells = _unit_square_triangles(nx, ny)
+    else:
+        coords, cells = _unit_square_quads(nx, ny)
+    # Map to [0, 1] x [0, 0.2] Sod tube geometry
+    coords[:, 1] *= 0.2
+    ext_f, _ = _extract_ext_and_int_facets(cells, cell_name)
+    n_nodes = coords.shape[0]
+    n_cells = cells.shape[0]
+
+    dom = ufl.Mesh(basix.ufl.element("Lagrange", cell_name, 1, shape=(2,)))
+    V_U = ufl.FunctionSpace(dom, basix.ufl.element("Lagrange", cell_name, 1, shape=(4,)))
+    V_eps = ufl.FunctionSpace(dom, basix.ufl.element("DG", cell_name, 0))
+    U = ufl.Coefficient(V_U)
+    U_b = ufl.Coefficient(V_U)
+    eps = ufl.Coefficient(V_eps)
+    W = ufl.TestFunction(V_U)
+    dU = ufl.TrialFunction(V_U)
+    dt_c = ufl.Constant(dom)
+    lam_c = ufl.Constant(dom)
+    n = ufl.FacetNormal(dom)
+
+    gamma = 1.4
+
+    def euler_flux(q: ufl.Coefficient) -> ufl.tensors.ListTensor:
+        rho, mx, my, E = q[0], q[1], q[2], q[3]
+        u_v, v_v = mx / rho, my / rho
+        p = (gamma - 1.0) * (E - 0.5 * (mx * mx + my * my) / rho)
+        return ufl.as_matrix(
+            [
+                [mx, my],
+                [mx * u_v + p, mx * v_v],
+                [my * u_v, my * v_v + p],
+                [(E + p) * u_v, (E + p) * v_v],
+            ]
+        )
+
+    F_u = euler_flux(U)
+    F_b = euler_flux(U_b)
+    p_u = (gamma - 1.0) * (U[3] - 0.5 * (U[1] * U[1] + U[2] * U[2]) / U[0])
+    Fn_wall = ufl.as_vector([0.0, p_u * n[0], p_u * n[1], 0.0])
+    Fn_far = 0.5 * (F_u * n + F_b * n) + 0.5 * lam_c * (U - U_b)
+    is_wall = ufl.gt(abs(n[1]), 0.5)
+    Fn_bc = ufl.as_vector([ufl.conditional(is_wall, Fn_wall[k], Fn_far[k]) for k in range(4)])
+
+    dx_q = ufl.dx(metadata={"quadrature_degree": 3})
+    ds_q = ufl.ds(metadata={"quadrature_degree": 3})
+    R = (
+        (ufl.inner(U, W) - dt_c * ufl.inner(F_u, ufl.grad(W))
+         + dt_c * eps * ufl.inner(ufl.grad(U), ufl.grad(W))) * dx_q
+        + dt_c * ufl.inner(Fn_bc, W) * ds_q
+    )
+    J = ufl.derivative(R, U, dU)
+
+    opts = CompileOptions(cache_dir=tmp_path / "cache")
+    op_act = compile_form(J, mode="action", compile_options=opts)
+    op_diag = compile_form(J, mode="diagonal", compile_options=opts)
+    op_bdiag = compile_form(J, mode="block_diagonal", compile_options=opts)
+    for op in (op_act, op_diag, op_bdiag):
+        for sub in (op, *op.extra_operators):
+            assert sub.compiled.stats.local_size_bytes == 0
+
+    # Sod shock-tube state at CFL = 2.0 (aggressive!)
+    U_host = np.zeros((n_nodes, 4), dtype=np.float64)
+    left = coords[:, 0] < 0.5
+    U_host[left, 0] = 1.0
+    U_host[left, 3] = 1.0 / (gamma - 1.0)
+    U_host[~left, 0] = 0.125
+    U_host[~left, 3] = 0.1 / (gamma - 1.0)
+    U_flat = U_host.ravel()
+    eps_host = np.full(n_cells, 1e-4, dtype=np.float64)
+    dg0_dm = np.arange(n_cells, dtype=np.int32)[:, None]
+
+    # Map U, eps by each operator's reduced `form_spec.coefficients` (U_b vanishes in dR/dU)
+    diag_c_arrs: dict[int, np.ndarray] = {}
+    for idx, c_obj in enumerate(op_diag.form_spec.coefficients):
+        if c_obj == U:
+            diag_c_arrs[idx] = U_flat
+        elif c_obj == eps:
+            diag_c_arrs[idx] = eps_host
+
+    act_c_arrs: dict[int, np.ndarray] = {}
+    for idx, c_obj in enumerate(op_act.form_spec.coefficients):
+        if c_obj == U:
+            act_c_arrs[idx] = U_flat
+        elif c_obj == eps:
+            act_c_arrs[idx] = eps_host
+
+    eps_idx = next(i for i, c_obj in enumerate(op_diag.form_spec.coefficients) if c_obj == eps)
+    assert op_bdiag.form_spec.coefficients[eps_idx] == eps
+    assert op_act.form_spec.coefficients[eps_idx] == eps
+
+    # CFL = 2.0: dt = 2.0 * dx / c_max (c_max = sqrt(1.4) ~ 1.183)
+    c_max = np.sqrt(gamma)
+    dt_val = 2.0 * (1.0 / nx) / c_max
+    consts = [dt_val, c_max]
+
+    with MeshGPU(coords, cells, cells, block_size=4) as mesh:
+        mesh.set_exterior_facets(ext_f)
+        mesh.register_coeff_dofmap(eps_idx, dg0_dm)
+
+        # Match diagonal and 4x4 block_diagonal against exact column probing on boundary & interior
+        d = op_diag.apply_numpy(mesh, coeff_arrays=diag_c_arrs, constants=consts)
+        blocks = op_bdiag.apply_numpy(mesh, coeff_arrays=diag_c_arrs, constants=consts).reshape(
+            n_nodes, 4, 4
+        )
+        probe_nodes = sorted({0, nx, n_nodes - 1, n_nodes // 2})
+        for i in probe_nodes:
+            for c in range(4):
+                e = np.zeros(n_nodes * 4)
+                e[i * 4 + c] = 1.0
+                col = op_act.apply_numpy(mesh, e, coeff_arrays=act_c_arrs, constants=consts)
+                np.testing.assert_allclose(d[i * 4 + c], col[i * 4 + c], rtol=1e-12, atol=1e-12)
+                np.testing.assert_allclose(
+                    blocks[i, :, c], col[i * 4 : i * 4 + 4], rtol=1e-12, atol=1e-12
+                )
+
+        # Mathematical guarantee: weak Lax-Friedrichs cancels the unbalanced boundary flux,
+        # so EVERY 4x4 nodal block across the entire mesh has strictly positive real eigenvalues!
+        min_re_eig = min(float(np.min(np.linalg.eigvals(blocks[i]).real)) for i in range(n_nodes))
+        max_cond = max(float(np.linalg.cond(blocks[i])) for i in range(n_nodes))
+        assert min_re_eig > 0.0, f"Non-positive boundary block eigenvalue: {min_re_eig}"
+        assert max_cond < 100.0, f"Ill-conditioned nodal block: max_cond={max_cond}"
