@@ -1,0 +1,462 @@
+"""GPU-resident PETSc MatShell wrapper backed by compiled cufc CUDA kernels."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+import numpy.typing as npt
+import ufl
+
+from cufc.jit.nvrtc_backend import CompileOptions, compile_cuda_kernel, to_device
+from cufc.petsc.block_jacobi import CufcBlockJacobiPC
+from cufc.petsc.vec_interop import (
+    _import_petsc,
+    create_cuda_vec,
+    get_petsc_stream,
+    petsc_scalar_type,
+    petsc_vec_buffer,
+    validate_cuda_vec,
+)
+from cufc.runtime.mesh_gpu import MeshGPU
+from cufc.runtime.operator import BoundOperator, MatrixFreeOperator, compile_form
+
+_BC_LIFT_HELPERS = """
+extern "C" __global__ void __launch_bounds__(256)
+cufc_extract_bc_only(
+    int n,
+    const unsigned char* __restrict__ bc_mask,
+    const {ctype}* __restrict__ g,
+    {ctype}* __restrict__ g_bc
+) {{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {{
+        g_bc[i] = bc_mask[i] ? g[i] : static_cast<{ctype}>(0);
+    }}
+}}
+
+extern "C" __global__ void __launch_bounds__(256)
+cufc_apply_rhs_bc_lift(
+    int n,
+    const unsigned char* __restrict__ bc_mask,
+    const {ctype}* __restrict__ g,
+    const {ctype}* __restrict__ ag_bc,
+    {ctype}* __restrict__ b
+) {{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {{
+        b[i] = bc_mask[i] ? g[i] : (b[i] - ag_bc[i]);
+    }}
+}}
+""".lstrip()
+
+
+class _MatPythonContext:
+    """PETSc MATPYTHON context delegating matrix operations to ``CufcMatShell``."""
+
+    def __init__(self, owner: CufcMatShell) -> None:
+        self._owner = owner
+
+    def mult(self, mat: Any, x: Any, y: Any) -> None:
+        self._owner._mult(x, y)
+
+    def multAdd(self, mat: Any, x: Any, v: Any, y: Any) -> None:  # noqa: N802
+        self._owner._mult_add(x, v, y)
+
+    def multTranspose(self, mat: Any, x: Any, y: Any) -> None:  # noqa: N802
+        self._owner._mult_transpose(x, y)
+
+    def getDiagonal(self, mat: Any, d: Any) -> None:  # noqa: N802
+        self._owner._get_diagonal(d)
+
+
+class CufcMatShell:
+    """GPU-resident matrix-free PETSc operator compiled from a UFL bilinear form.
+
+    Compiles CUDA kernels for:
+      - ``MATOP_MULT`` / ``MATOP_MULT_ADD`` via ``ufl.action(a, x)``
+      - ``MATOP_GET_DIAGONAL`` via ``mode="diagonal"`` (for ``PCJACOBI`` / Chebyshev / MG)
+      - ``MATOP_MULT_TRANSPOSE`` lazily via ``ufl.action(ufl.adjoint(a), x)``
+
+    All vector operations execute strictly on ``VECCUDA`` device pointers via PETSc's
+    default CUDA stream with zero host-device transfers during Krylov solves.
+    """
+
+    def __init__(
+        self,
+        form: ufl.Form,
+        mesh: MeshGPU,
+        *,
+        comm: Any | None = None,
+        trial_mesh: MeshGPU | None = None,
+        coeff_arrays: dict[int, npt.NDArray[Any]] | None = None,
+        constants: npt.NDArray[Any] | list[float] | None = None,
+        compile_diagonal: bool = True,
+        max_regs_32bit: int = 64,
+        compile_options: CompileOptions | None = None,
+        warn_on_spills: bool = True,
+    ) -> None:
+        PETSc = _import_petsc()
+        scalar_type = petsc_scalar_type()
+        if mesh.scalar_type != scalar_type:
+            raise ValueError(
+                f"MeshGPU scalar_type={mesh.scalar_type!r} does not match "
+                f"PETSc ScalarType={scalar_type!r}."
+            )
+
+        self.form = form
+        self.mesh = mesh
+        self.trial_mesh = trial_mesh if trial_mesh is not None else mesh
+        self.comm = comm if comm is not None else PETSc.COMM_SELF
+        self.scalar_type = scalar_type
+        self._max_regs_32bit = max_regs_32bit
+        self._compile_options = compile_options
+        self._warn_on_spills = warn_on_spills
+        self._stream = get_petsc_stream()
+
+        # Compile primary matrix-free action operator
+        self.action_op: MatrixFreeOperator = compile_form(
+            form,
+            mode="action",
+            scalar_type=scalar_type,
+            device_id=mesh.device_id,
+            max_regs_32bit=max_regs_32bit,
+            compile_options=compile_options,
+            warn_on_spills=warn_on_spills,
+        )
+
+        # Optional eager diagonal operator (enables PCJACOBI and Chebyshev smoothers)
+        self.diagonal_op: MatrixFreeOperator | None = None
+        if compile_diagonal:
+            args = form.arguments()
+            if len(args) == 2 and args[0].ufl_element() == args[1].ufl_element():
+                self.diagonal_op = compile_form(
+                    form,
+                    mode="diagonal",
+                    scalar_type=scalar_type,
+                    device_id=mesh.device_id,
+                    max_regs_32bit=max_regs_32bit,
+                    compile_options=compile_options,
+                    warn_on_spills=warn_on_spills,
+                )
+
+        # Adjoint operator compiled lazily on first MATOP_MULT_TRANSPOSE
+        self.adjoint_op: MatrixFreeOperator | None = None
+
+        # Auxiliary coefficient and constant buffers resident on GPU
+        self._owned_buffers: list[Any] = []
+        self._action_coeff_buffers: dict[int, Any] = {}
+        self._diag_coeff_buffers: dict[int, Any] = {}
+        self._constants_buffer: Any | None = None
+        self._bound_action: BoundOperator | None = None
+        self._bound_diag: BoundOperator | None = None
+        self._block_jacobi_pc: CufcBlockJacobiPC | None = None
+
+        if coeff_arrays:
+            self.set_coefficients(coeff_arrays)
+        if constants is not None:
+            self.set_constants(constants)
+
+        # Build PETSc MATPYTHON (Python-native MatShell) with VECCUDA vector type
+        n_rows = mesh.total_dofs
+        n_cols = self.trial_mesh.total_dofs
+        self._ctx = _MatPythonContext(self)
+        self._mat = PETSc.Mat().createPython(((n_rows, None), (n_cols, None)), comm=self.comm)
+        self._mat.setPythonContext(self._ctx)
+        self._mat.setVecType(PETSc.Vec.Type.CUDA)
+        self._mat.setUp()
+
+        self._extract_bc_kernel: Any | None = None
+        self._rhs_lift_kernel: Any | None = None
+        self._action_flops = self.mesh.num_cells * self.action_op.ir.flops_per_cell
+        self._destroyed = False
+
+    def attach_block_jacobi(self, pc: Any) -> CufcBlockJacobiPC:
+        """Lazily compile & attach a GPU Point-Block Jacobi PC for coupled vector operators."""
+        if self._block_jacobi_pc is None:
+            bj = CufcBlockJacobiPC(
+                self.form,
+                self.mesh,
+                constants_buffer=self._constants_buffer,
+                max_regs_32bit=self._max_regs_32bit,
+                compile_options=self._compile_options,
+                warn_on_spills=self._warn_on_spills,
+            )
+            if self._action_coeff_buffers:
+                by_obj = {
+                    self.action_op.form_spec.coefficients[idx]: buf
+                    for idx, buf in self._action_coeff_buffers.items()
+                }
+                for idx, c_obj in enumerate(bj.block_diag_op.form_spec.coefficients):
+                    if c_obj in by_obj:
+                        bj._coeff_bufs[idx] = by_obj[c_obj]
+            self._block_jacobi_pc = bj
+        self._block_jacobi_pc.attach(pc)
+        return self._block_jacobi_pc
+
+    def _invalidate_bindings(self) -> None:
+        self._bound_action = None
+        self._bound_diag = None
+        if self._block_jacobi_pc is not None:
+            if self._action_coeff_buffers:
+                by_obj = {
+                    self.action_op.form_spec.coefficients[idx]: buf
+                    for idx, buf in self._action_coeff_buffers.items()
+                }
+                for idx, c_obj in enumerate(
+                    self._block_jacobi_pc.block_diag_op.form_spec.coefficients
+                ):
+                    if c_obj in by_obj:
+                        self._block_jacobi_pc._coeff_bufs[idx] = by_obj[c_obj]
+            self._block_jacobi_pc._constants_buf = self._constants_buffer
+            self._block_jacobi_pc.invalidate()
+        if hasattr(self, "_mat"):
+            self._mat.stateIncrease()
+
+    @property
+    def mat(self) -> Any:
+        """Return the underlying GPU-resident PETSc ``Mat``."""
+        return self._mat
+
+    def set_coefficients(self, coeff_arrays: dict[int, npt.NDArray[Any]]) -> None:
+        """Upload non-action form coefficients to GPU memory.
+
+        ``coeff_arrays`` is keyed by original form coefficient index (0, 1, ...) from the
+        bilinear form ``a(u, v)`` (excluding the matrix-free action vector ``x``).
+        """
+        orig_coeffs = self.form.coefficients()
+        # Map original coefficient object -> uploaded GPU buffer
+        uploaded: dict[Any, Any] = {}
+        for orig_idx, arr in coeff_arrays.items():
+            c_obj = orig_coeffs[orig_idx]
+            buf = to_device(
+                np.asarray(arr, dtype=self.mesh.dtype),
+                device=self.mesh.device,
+                stream=self._stream,
+            )
+            self._owned_buffers.append(buf)
+            uploaded[c_obj] = buf
+
+        # Bind buffers to reduced coefficient indices in action_op and diagonal_op
+        for red_idx, c_obj in enumerate(self.action_op.form_spec.coefficients):
+            if c_obj in uploaded:
+                self._action_coeff_buffers[red_idx] = uploaded[c_obj]
+
+        if self.diagonal_op is not None:
+            for red_idx, c_obj in enumerate(self.diagonal_op.form_spec.coefficients):
+                if c_obj in uploaded:
+                    self._diag_coeff_buffers[red_idx] = uploaded[c_obj]
+        self._invalidate_bindings()
+
+    def set_constants(self, constants: npt.NDArray[Any] | list[float]) -> None:
+        """Upload scalar ``ufl.Constant`` values to GPU memory."""
+        arr = np.asarray(constants, dtype=self.mesh.dtype)
+        buf = to_device(arr, device=self.mesh.device, stream=self._stream)
+        self._owned_buffers.append(buf)
+        self._constants_buffer = buf
+        self._invalidate_bindings()
+
+    def create_vecs(self) -> tuple[Any, Any]:
+        """Return a pair ``(x, y)`` of GPU-resident ``VECCUDA`` vectors compatible with this Mat."""
+        x = create_cuda_vec(
+            self.trial_mesh.total_dofs, comm=self.comm, block_size=self.trial_mesh.block_size
+        )
+        y = create_cuda_vec(self.mesh.total_dofs, comm=self.comm, block_size=self.mesh.block_size)
+        return x, y
+
+    def _get_bound_action(self) -> BoundOperator:
+        if self._bound_action is None:
+            is_square = self.trial_mesh is self.mesh
+            x_mask = self.trial_mesh.d_bc_mask if not is_square else None
+            if not is_square and x_mask is None:
+                x_mask = np.uint64(0)
+            self._bound_action = self.action_op.bind(
+                self.mesh,
+                coeff_buffers=self._action_coeff_buffers,
+                constants_buffer=self._constants_buffer,
+                trial_mesh=None if is_square else self.trial_mesh,
+                trial_bc_mask=x_mask,
+                apply_bc_identity=is_square,
+            )
+        return self._bound_action
+
+    def _mult(self, x: Any, y: Any) -> None:
+        PETSc = _import_petsc()
+        validate_cuda_vec(x)
+        validate_cuda_vec(y)
+        bound = self._get_bound_action()
+        hx = x.getCUDAHandle("r")
+        hy = y.getCUDAHandle("w")
+        try:
+            bound.launch(self._stream, x_ptr=int(hx), y_ptr=int(hy), zero_output=True)
+        finally:
+            y.restoreCUDAHandle(hy, "w")
+            x.restoreCUDAHandle(hx, "r")
+        PETSc.Log.logFlops(self._action_flops)
+
+    def _mult_add(self, x: Any, v: Any, y: Any) -> None:
+        PETSc = _import_petsc()
+        validate_cuda_vec(x)
+        validate_cuda_vec(y)
+        if v != y:
+            v.copy(y)
+        bound = self._get_bound_action()
+        hx = x.getCUDAHandle("r")
+        hy = y.getCUDAHandle("rw")
+        try:
+            bound.launch(self._stream, x_ptr=int(hx), y_ptr=int(hy), zero_output=False)
+        finally:
+            y.restoreCUDAHandle(hy, "rw")
+            x.restoreCUDAHandle(hx, "r")
+        PETSc.Log.logFlops(self._action_flops)
+
+    def _mult_transpose(self, x: Any, y: Any) -> None:
+        PETSc = _import_petsc()
+        if self.adjoint_op is None:
+            self.adjoint_op = compile_form(
+                self.form,
+                mode="adjoint_action",
+                scalar_type=self.scalar_type,
+                device_id=self.mesh.device_id,
+                max_regs_32bit=self._max_regs_32bit,
+                compile_options=self._compile_options,
+                warn_on_spills=self._warn_on_spills,
+            )
+        # Re-bind any uploaded coefficients for adjoint_op
+        adj_cbufs: dict[int, Any] = {}
+        if self._action_coeff_buffers:
+            by_obj = {
+                self.action_op.form_spec.coefficients[idx]: buf
+                for idx, buf in self._action_coeff_buffers.items()
+            }
+            for red_idx, c_obj in enumerate(self.adjoint_op.form_spec.coefficients):
+                if c_obj in by_obj:
+                    adj_cbufs[red_idx] = by_obj[c_obj]
+
+        with petsc_vec_buffer(x, "r") as d_x, petsc_vec_buffer(y, "w") as d_y:
+            self.adjoint_op.apply_device(
+                self.mesh,
+                d_x,
+                d_y,
+                stream=self._stream,
+                coeff_buffers=adj_cbufs,
+                constants_buffer=self._constants_buffer,
+                zero_output=True,
+            )
+        PETSc.Log.logFlops(self.mesh.num_cells * self.adjoint_op.ir.flops_per_cell)
+
+    def _get_diagonal(self, d: Any) -> None:
+        PETSc = _import_petsc()
+        validate_cuda_vec(d)
+        if self.diagonal_op is None:
+            self.diagonal_op = compile_form(
+                self.form,
+                mode="diagonal",
+                scalar_type=self.scalar_type,
+                device_id=self.mesh.device_id,
+                max_regs_32bit=self._max_regs_32bit,
+                compile_options=self._compile_options,
+                warn_on_spills=self._warn_on_spills,
+            )
+            self._bound_diag = None
+        if self._bound_diag is None:
+            self._bound_diag = self.diagonal_op.bind(
+                self.mesh,
+                coeff_buffers=self._diag_coeff_buffers,
+                constants_buffer=self._constants_buffer,
+                apply_bc_identity=True,
+            )
+        hd = d.getCUDAHandle("w")
+        try:
+            self._bound_diag.launch(self._stream, y_ptr=int(hd), zero_output=True)
+        finally:
+            d.restoreCUDAHandle(hd, "w")
+        PETSc.Log.logFlops(self.mesh.num_cells * self.diagonal_op.ir.flops_per_cell)
+
+    def lift_rhs(self, b: Any, g: Any) -> None:
+        """Apply inhomogeneous Dirichlet lifting ``b <- b - A_raw * g_bc; b[bc] = g[bc]`` on GPU.
+
+        Computes the matrix-free action on the boundary values ``g_bc`` strictly on the GPU
+        without assembling any matrix or copying vectors to the CPU.
+        """
+        if self.mesh.d_bc_mask is None:
+            return
+
+        if self._extract_bc_kernel is None or self._rhs_lift_kernel is None:
+            ctype = "float" if self.scalar_type == "float32" else "double"
+            src = _BC_LIFT_HELPERS.format(ctype=ctype)
+            self._extract_bc_kernel = compile_cuda_kernel(
+                src,
+                "cufc_extract_bc_only",
+                device_id=self.mesh.device_id,
+                block_size=256,
+                warn_on_spills=False,
+            )
+            self._rhs_lift_kernel = compile_cuda_kernel(
+                src,
+                "cufc_apply_rhs_bc_lift",
+                device_id=self.mesh.device_id,
+                block_size=256,
+                warn_on_spills=False,
+            )
+
+        n = self.mesh.total_dofs
+        grid = (n + 255) // 256
+        nbytes = n * self.mesh.dtype.itemsize
+        d_g_bc = self.mesh.device.allocate(nbytes, stream=self._stream)
+        d_ag_bc = self.mesh.device.allocate(nbytes, stream=self._stream)
+        try:
+            with petsc_vec_buffer(g, "r") as d_g, petsc_vec_buffer(b, "rw") as d_b:
+                # 1. Build g_bc (zero on interior, g on BC DOFs)
+                self._extract_bc_kernel.launch(
+                    self._stream, grid, 256, np.int32(n), self.mesh.d_bc_mask, d_g, d_g_bc
+                )
+                # 2. Compute raw A * g_bc with BC masking temporarily disabled so column
+                #    couplings from BC DOFs into interior DOFs are evaluated!
+                saved_mask = self.mesh.d_bc_mask
+                self.mesh.d_bc_mask = None
+                try:
+                    self.action_op.apply_device(
+                        self.mesh,
+                        d_g_bc,
+                        d_ag_bc,
+                        stream=self._stream,
+                        coeff_buffers=self._action_coeff_buffers,
+                        constants_buffer=self._constants_buffer,
+                        zero_output=True,
+                    )
+                finally:
+                    self.mesh.d_bc_mask = saved_mask
+                # 3. Update b[interior] -= (A * g_bc)[interior], b[bc] = g[bc]
+                self._rhs_lift_kernel.launch(
+                    self._stream,
+                    grid,
+                    256,
+                    np.int32(n),
+                    self.mesh.d_bc_mask,
+                    d_g,
+                    d_ag_bc,
+                    d_b,
+                )
+        finally:
+            d_g_bc.close()
+            d_ag_bc.close()
+
+    def destroy(self) -> None:
+        """Destroy the PETSc Mat and release any owned auxiliary GPU buffers."""
+        if self._destroyed:
+            return
+        if self._block_jacobi_pc is not None:
+            self._block_jacobi_pc.destroy()
+            self._block_jacobi_pc = None
+        self._mat.destroy()
+        for buf in self._owned_buffers:
+            buf.close()
+        self._owned_buffers.clear()
+        self._destroyed = True
+
+    def __enter__(self) -> CufcMatShell:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.destroy()

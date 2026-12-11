@@ -1,0 +1,61 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cufc"
+version = "0.1.0"
+description = "CUDA Form Compiler for matrix-free GPU-resident FEM solves with PETSc MatShell"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.0",
+    "fenics-ufl>=2024.2",
+    "fenics-basix>=0.9",
+]
+
+[project.optional-dependencies]
+cu12 = ["cuda-core[cu12]>=1.0"]
+cu13 = ["cuda-core[cu13]>=1.0"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+    "mypy>=1.13",
+]
+
+[tool.uv]
+conflicts = [
+    [
+        { extra = "cu12" },
+        { extra = "cu13" },
+    ],
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cufc"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "gpu: tests requiring an NVIDIA GPU",
+    "petsc: tests requiring CUDA-enabled petsc4py",
+    "dolfinx: reference equivalence tests requiring dolfinx/ffcx",
+    "slow: high-order or large-mesh tests",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.14"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+ignore_missing_imports = true

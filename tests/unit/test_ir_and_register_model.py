@@ -1,0 +1,300 @@
+"""Pure-CPU unit and numerical-correctness tests for cufc.ir and cufc.optimize."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import basix
+import basix.ufl
+import numpy as np
+import pytest
+import ufl
+
+from cufc.frontend import analyze_form, prepare_jacobian_action_form
+from cufc.ir import DependencyKind, OpKind, ScalarGraph, lower_integral_to_ir
+from cufc.optimize import (
+    DofmapLayout,
+    ExecutionStrategy,
+    schedule_graph,
+    select_launch_plan,
+)
+
+
+def _eval_graph(
+    graph: ScalarGraph,
+    roots: tuple[int, ...],
+    env: dict[tuple[OpKind, tuple[Any, ...]], float],
+) -> tuple[float, ...]:
+    """Reference interpreter for ScalarGraph to verify mathematical accuracy of IR lowering."""
+    vals: dict[int, float] = {}
+    for node in graph.nodes:
+        if node.op == OpKind.LITERAL:
+            assert node.value is not None
+            vals[node.id] = node.value
+        elif node.is_terminal:
+            vals[node.id] = env[(node.op, node.meta)]
+        else:
+            a = [vals[c] for c in node.args]
+            if node.op == OpKind.ADD:
+                vals[node.id] = a[0] + a[1]
+            elif node.op == OpKind.SUB:
+                vals[node.id] = a[0] - a[1]
+            elif node.op == OpKind.MUL:
+                vals[node.id] = a[0] * a[1]
+            elif node.op == OpKind.DIV:
+                vals[node.id] = a[0] / a[1]
+            elif node.op == OpKind.NEG:
+                vals[node.id] = -a[0]
+            elif node.op == OpKind.POW:
+                vals[node.id] = a[0] ** a[1]
+            elif node.op == OpKind.ABS:
+                vals[node.id] = abs(a[0])
+            elif node.op == OpKind.SQRT:
+                vals[node.id] = math.sqrt(a[0])
+            elif node.op == OpKind.SIN:
+                vals[node.id] = math.sin(a[0])
+            elif node.op == OpKind.COS:
+                vals[node.id] = math.cos(a[0])
+            elif node.op == OpKind.EXP:
+                vals[node.id] = math.exp(a[0])
+            elif node.op == OpKind.LOG:
+                vals[node.id] = math.log(a[0])
+            elif node.op == OpKind.COND:
+                vals[node.id] = a[1] if a[0] != 0.0 else a[2]
+            elif node.op == OpKind.GT:
+                vals[node.id] = 1.0 if a[0] > a[1] else 0.0
+            else:
+                raise NotImplementedError(node.op)
+    return tuple(vals[r] for r in roots)
+
+
+def _domain(cell_name: str, coord_degree: int = 1) -> ufl.Mesh:
+    gdim = {"interval": 1, "triangle": 2, "quadrilateral": 2, "tetrahedron": 3, "hexahedron": 3}[
+        cell_name
+    ]
+    return ufl.Mesh(basix.ufl.element("Lagrange", cell_name, coord_degree, shape=(gdim,)))
+
+
+def test_poisson_action_ir_and_exact_flux_numerics() -> None:
+    domain = _domain("tetrahedron")
+    V = ufl.FunctionSpace(domain, basix.ufl.element("Lagrange", "tetrahedron", 2))
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    kappa = ufl.Coefficient(V)
+    alpha = ufl.Constant(domain)
+    a = (kappa * ufl.inner(ufl.grad(u), ufl.grad(v)) + alpha * u * v) * ufl.dx
+
+    spec = analyze_form(a, mode="action")
+    ir = lower_integral_to_ir(spec)
+
+    assert ir.mode == "action"
+    assert ir.geometry.is_affine
+    assert ir.geometry.needs_jacobian_inv
+    assert ir.geometry.needs_jacobian_det
+    assert len(ir.coeff_evals) == 2
+    assert len(ir.fluxes) == 4  # 1 value flux + 3 reference-gradient fluxes
+    assert ir.flops_per_cell > 0
+    assert ir.arithmetic_intensity > 0.0
+
+    # No unfactored arguments remain
+    assert not ir.qpoint_graph.find_terminals(OpKind.ARG_VAL)
+    assert not ir.qpoint_graph.find_terminals(OpKind.ARG_GRAD)
+
+    # Verify dependency tagging: JacobianInv/Det are PIECEWISE on affine tet
+    for n in ir.qpoint_graph.find_terminals(OpKind.JACOBIAN_INV):
+        assert n.dep == DependencyKind.PIECEWISE
+    for n in ir.qpoint_graph.find_terminals(OpKind.JACOBIAN_DET):
+        assert n.dep == DependencyKind.PIECEWISE
+
+    # Numerical check of fluxes against analytical formula:
+    # F_val = w * |detJ| * alpha * x_val
+    # F_grad_d = w * |detJ| * kappa * (K @ K^T @ grad_x)[d]
+    rng = np.random.default_rng(7)
+    J = np.array([[2.0, 0.3, -0.1], [0.1, 1.5, 0.2], [0.0, -0.2, 1.8]])
+    K = np.linalg.inv(J)
+    detJ = float(np.linalg.det(J))
+    w_q = 0.25
+    alpha_val = 1.7
+    kappa_val = 3.2
+    x_val = 0.9
+    grad_x_ref = rng.standard_normal(3)
+
+    act_idx = spec.action_coefficient_index
+    assert act_idx is not None
+    kappa_idx = 1 - act_idx
+
+    env: dict[tuple[OpKind, tuple[Any, ...]], float] = {
+        (OpKind.QUAD_WEIGHT, ()): w_q,
+        (OpKind.JACOBIAN_DET, ()): detJ,
+        (OpKind.CONSTANT, (0, 0)): alpha_val,
+        (OpKind.COEFF_VAL, (kappa_idx, 0)): kappa_val,
+        (OpKind.COEFF_VAL, (act_idx, 0)): x_val,
+    }
+    for r in range(3):
+        env[(OpKind.COEFF_GRAD, (act_idx, 0, r))] = float(grad_x_ref[r])
+        for c in range(3):
+            env[(OpKind.JACOBIAN_INV, (r, c))] = float(K[r, c])
+
+    flux_vals = _eval_graph(ir.qpoint_graph, ir.output_roots, env)
+    flux_by_axis = {f.deriv_axis: val for f, val in zip(ir.fluxes, flux_vals, strict=True)}
+
+    expected_f_val = w_q * abs(detJ) * alpha_val * x_val
+    # Physical grad(x) = K^T @ grad_x_ref, then pullback to ref grad(v): K @ grad_x_phys
+    expected_f_grad = w_q * abs(detJ) * kappa_val * (K @ (K.T @ grad_x_ref))
+
+    np.testing.assert_allclose(flux_by_axis[None], expected_f_val, rtol=1e-13)
+    for d in range(3):
+        np.testing.assert_allclose(flux_by_axis[d], expected_f_grad[d], rtol=1e-13)
+
+
+def test_poisson_diagonal_ir_merges_symmetric_weights() -> None:
+    domain = _domain("hexahedron")
+    V = ufl.FunctionSpace(domain, basix.ufl.element("Lagrange", "hexahedron", 2))
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    a = ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
+
+    spec = analyze_form(a, mode="diagonal")
+    ir = lower_integral_to_ir(spec)
+
+    assert ir.mode == "diagonal"
+    assert len(ir.fluxes) == 0
+    # 3D symmetric 3x3 metric tensor has 6 upper-triangular pairs: (0,0)..(2,2)
+    assert len(ir.diagonal_terms) == 6
+    pairs = [(t.test_deriv_axis, t.trial_deriv_axis) for t in ir.diagonal_terms]
+    assert pairs == [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)]
+
+    # Check numerical values: W_{d, d} = w * |detJ| * (K @ K^T)_{d, d},
+    # and off-diagonal merged weight W_{d, d'} = 2 * w * |detJ| * (K @ K^T)_{d, d'}.
+    J = np.array([[1.4, 0.2, 0.0], [0.1, 1.1, -0.3], [0.05, 0.1, 0.9]])
+    K = np.linalg.inv(J)
+    G = K @ K.T
+    detJ = float(np.linalg.det(J))
+    w_q = 0.125
+    env: dict[tuple[OpKind, tuple[Any, ...]], float] = {
+        (OpKind.QUAD_WEIGHT, ()): w_q,
+        (OpKind.JACOBIAN_DET, ()): detJ,
+    }
+    for r in range(3):
+        for c in range(3):
+            env[(OpKind.JACOBIAN_INV, (r, c))] = float(K[r, c])
+
+    weights = _eval_graph(ir.qpoint_graph, ir.output_roots, env)
+    for term, w_val in zip(ir.diagonal_terms, weights, strict=True):
+        assert term.test_deriv_axis is not None and term.trial_deriv_axis is not None
+        factor = 1.0 if term.test_deriv_axis == term.trial_deriv_axis else 2.0
+        expected = factor * w_q * abs(detJ) * G[term.test_deriv_axis, term.trial_deriv_axis]
+        np.testing.assert_allclose(w_val, expected, rtol=1e-13)
+
+
+def test_nonlinear_plaplacian_jacobian_and_elasticity_ir() -> None:
+    domain = _domain("triangle")
+    V = ufl.FunctionSpace(domain, basix.ufl.element("Lagrange", "triangle", 2))
+    v = ufl.TestFunction(V)
+    u_st = ufl.Coefficient(V)
+    eps = ufl.Constant(domain)
+    grad_u = ufl.grad(u_st)
+    F = (eps + ufl.inner(grad_u, grad_u)) * ufl.inner(grad_u, ufl.grad(v)) * ufl.dx
+    J_act, dx_c = prepare_jacobian_action_form(F, u_st)
+    spec = analyze_form(J_act, mode="action", action_coefficient=dx_c)
+    ir = lower_integral_to_ir(spec)
+
+    assert len(ir.fluxes) == 2  # 2D gradient fluxes
+    assert len(ir.coeff_evals) == 2
+    assert ir.geometry.can_precompute_qdata
+
+    # 3D vector linear elasticity
+    dom3 = _domain("tetrahedron")
+    V_vec = ufl.FunctionSpace(dom3, basix.ufl.element("Lagrange", "tetrahedron", 1, shape=(3,)))
+    u3, v3 = ufl.TrialFunction(V_vec), ufl.TestFunction(V_vec)
+    sym_grad = lambda w: ufl.sym(ufl.grad(w))  # noqa: E731
+    a_el = ufl.inner(sym_grad(u3), sym_grad(v3)) * ufl.dx
+    ir_el = lower_integral_to_ir(analyze_form(a_el, mode="action"))
+    assert len(ir_el.fluxes) == 9  # 3 components x 3 reference derivative axes
+    assert ir_el.test_table.block_size == 3
+
+
+def test_register_scheduler_rematerializes_under_tight_budget() -> None:
+    # Build a FEM-like DAG where 5 shared terminals produce 15 pairwise products
+    # (analogous to 3D Jacobian/metric tensor entries) reused both early and late.
+    g = ScalarGraph()
+    ts = [g.terminal(OpKind.JACOBIAN_INV, (0, i), DependencyKind.PIECEWISE) for i in range(5)]
+    cheaps = [g.op(OpKind.MUL, ts[i], ts[j]) for i in range(5) for j in range(i, 5)]
+    acc = g.literal(0.0)
+    for ch in cheaps:
+        acc = g.op(OpKind.ADD, acc, ch)
+    for ch in cheaps:
+        acc = g.op(OpKind.ADD, acc, g.op(OpKind.MUL, ch, ch))
+
+    sched_loose = schedule_graph(g, (acc,), scalar_bits=64, max_regs_32bit=128)
+    sched_tight = schedule_graph(g, (acc,), scalar_bits=64, max_regs_32bit=32)
+
+    assert len(sched_loose.order) > 0
+    assert sched_tight.peak_live_scalars < sched_loose.peak_live_scalars
+    assert len(sched_tight.rematerialized_nodes) > 0
+    assert sched_tight.estimated_regs_32bit <= 32
+    assert not sched_tight.spills_predicted
+
+
+@pytest.mark.parametrize(
+    ("cell_name", "degree", "block_size", "expected_strategy", "expected_layout"),
+    [
+        ("triangle", 1, 1, ExecutionStrategy.ONE_THREAD_PER_CELL, DofmapLayout.SOA),
+        ("tetrahedron", 1, 1, ExecutionStrategy.ONE_THREAD_PER_CELL, DofmapLayout.SOA),
+        ("tetrahedron", 3, 1, ExecutionStrategy.WARP_PER_CELL, DofmapLayout.AOS),
+        ("tetrahedron", 3, 3, ExecutionStrategy.WARP_PER_CELL, DofmapLayout.AOS),
+        ("tetrahedron", 4, 1, ExecutionStrategy.BLOCK_PER_CELL_SIMPLEX, DofmapLayout.AOS),
+        ("quadrilateral", 3, 1, ExecutionStrategy.BLOCK_3D_SUMFACT, DofmapLayout.AOS),
+        ("hexahedron", 1, 1, ExecutionStrategy.BLOCK_3D_SUMFACT, DofmapLayout.AOS),
+        ("hexahedron", 4, 1, ExecutionStrategy.BLOCK_2D_ZSWEEP_SUMFACT, DofmapLayout.AOS),
+    ],
+)
+def test_launch_strategy_selection(
+    cell_name: str,
+    degree: int,
+    block_size: int,
+    expected_strategy: ExecutionStrategy,
+    expected_layout: DofmapLayout,
+) -> None:
+    domain = _domain(cell_name)
+    shape = (block_size,) if block_size > 1 else ()
+    el = basix.ufl.element("Lagrange", cell_name, degree, shape=shape)
+    V = ufl.FunctionSpace(domain, el)
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    a = ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
+
+    ir = lower_integral_to_ir(analyze_form(a, mode="action"))
+    plan = select_launch_plan(ir, scalar_bits=64)
+
+    assert plan.strategy == expected_strategy
+    assert plan.dofmap_layout == expected_layout
+    assert plan.threads_per_block > 0
+    assert plan.cells_per_block >= 1
+    assert plan.min_blocks_per_sm >= 1
+    assert not plan.scheduled_graph.spills_predicted
+
+    # Verify +1 bank-conflict padding on even tensor-product inner dimensions
+    if expected_strategy in (
+        ExecutionStrategy.BLOCK_3D_SUMFACT,
+        ExecutionStrategy.BLOCK_2D_ZSWEEP_SUMFACT,
+    ):
+        assert plan.shared_memory_bytes > 0
+        assert plan.shared_pad_stride % 2 == 1 or plan.shared_pad_stride == 1
+
+
+def test_launch_plan_detects_collocated_gll() -> None:
+    domain = _domain("hexahedron")
+    be = basix.create_tp_element(
+        basix.ElementFamily.P,
+        basix.CellType.hexahedron,
+        4,
+        basix.LagrangeVariant.gll_warped,
+    )
+    V = ufl.FunctionSpace(domain, basix.ufl.wrap_element(be))
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    dx_gll = ufl.dx(metadata={"quadrature_degree": 7, "quadrature_rule": "gll"})
+    a = ufl.inner(ufl.grad(u), ufl.grad(v)) * dx_gll
+
+    ir = lower_integral_to_ir(analyze_form(a, mode="action"))
+    plan = select_launch_plan(ir, scalar_bits=64)
+    assert plan.strategy == ExecutionStrategy.BLOCK_2D_ZSWEEP_SUMFACT
+    assert plan.use_collocated_gll

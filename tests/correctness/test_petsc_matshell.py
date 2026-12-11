@@ -1,0 +1,329 @@
+"""Step 5 end-to-end GPU-resident PETSc MatShell (VECCUDA) correctness tests."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import basix
+import basix.ufl
+import numpy as np
+import pytest
+import ufl
+
+PETSc = pytest.importorskip("petsc4py.PETSc")
+
+from cufc import CompileOptions, MeshGPU  # noqa: E402
+from cufc.petsc import CufcMatShell, create_cuda_vec  # noqa: E402
+from tests.correctness.test_simplex_mvp import (  # noqa: E402
+    _assemble_scalar_reference,
+    _build_lagrange_dofmap,
+    _unit_cube_tets,
+    _unit_square_triangles,
+)
+
+
+def _boundary_dofs_box(dof_coords: np.ndarray, tol: float = 1e-6) -> np.ndarray:
+    mins = dof_coords.min(axis=0)
+    maxs = dof_coords.max(axis=0)
+    on_bdry = np.zeros(dof_coords.shape[0], dtype=bool)
+    for d in range(dof_coords.shape[1]):
+        on_bdry |= (dof_coords[:, d] <= mins[d] + tol) | (dof_coords[:, d] >= maxs[d] - tol)
+    return np.where(on_bdry)[0].astype(np.int32)
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+def test_matshell_materialize_multadd_and_diagonal(tmp_path: Path) -> None:
+    coords, coord_dm = _unit_square_triangles(3, 3)
+    ct = basix.CellType.triangle
+    dofmap, dof_coords = _build_lagrange_dofmap(coords, coord_dm, ct, degree=2)
+    n_dofs = dof_coords.shape[0]
+    bc_dofs = _boundary_dofs_box(dof_coords)
+
+    domain = ufl.Mesh(basix.ufl.element("Lagrange", "triangle", 1, shape=(2,)))
+    V = ufl.FunctionSpace(domain, basix.ufl.element("Lagrange", "triangle", 2))
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    kappa = ufl.Coefficient(V)
+    alpha = ufl.Constant(domain)
+    a = (kappa * ufl.inner(ufl.grad(u), ufl.grad(v)) + alpha * u * v) * ufl.dx
+
+    kappa_vec = 1.2 + 0.3 * dof_coords[:, 0]
+    alpha_val = 0.5
+    opts = CompileOptions(cache_dir=tmp_path)
+
+    with (
+        MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc_dofs) as mesh,
+        CufcMatShell(
+            a,
+            mesh,
+            coeff_arrays={0: kappa_vec},
+            constants=[alpha_val],
+            compile_options=opts,
+        ) as shell,
+    ):
+        A_ref = _assemble_scalar_reference(
+            coords,
+            coord_dm,
+            dofmap,
+            ct,
+            2,
+            kappa_vals=kappa_vec,
+            alpha=alpha_val,
+            quad_degree=shell.action_op.ir.quadrature.degree,
+        )
+        A_bc = A_ref.copy()
+        A_bc[bc_dofs, :] = 0.0
+        A_bc[:, bc_dofs] = 0.0
+        A_bc[bc_dofs, bc_dofs] = 1.0
+
+        # 1. Materialize MatShell column-by-column via PETSc MatMult into dense array
+        x_e, y_e = shell.create_vecs()
+        A_mat = np.zeros((n_dofs, n_dofs), dtype=np.float64)
+        for col in range(n_dofs):
+            x_e.zeroEntries()
+            x_e.setValue(col, 1.0)
+            x_e.assemble()
+            shell.mat.mult(x_e, y_e)
+            A_mat[:, col] = y_e.getArray(readonly=True)
+        np.testing.assert_allclose(A_mat, A_bc, rtol=1e-12, atol=1e-12)
+
+        # 2. Verify MATOP_GET_DIAGONAL on VECCUDA
+        d_vec = create_cuda_vec(n_dofs)
+        shell.mat.getDiagonal(d_vec)
+        np.testing.assert_allclose(d_vec.getArray(readonly=True), np.diag(A_bc), rtol=1e-12)
+
+        # 3. Verify MATOP_MULT_ADD (both out-of-place and in-place v == y)
+        rng = np.random.default_rng(11)
+        x_np = rng.standard_normal(n_dofs)
+        v_np = rng.standard_normal(n_dofs)
+        x_e.setArray(x_np)
+        v_vec = create_cuda_vec(n_dofs)
+        v_vec.setArray(v_np)
+        shell.mat.multAdd(x_e, v_vec, y_e)
+        np.testing.assert_allclose(y_e.getArray(readonly=True), A_bc @ x_np + v_np, rtol=1e-12)
+
+        shell.mat.multAdd(x_e, v_vec, v_vec)
+        np.testing.assert_allclose(v_vec.getArray(readonly=True), A_bc @ x_np + v_np, rtol=1e-12)
+
+        # 4. Verify CPU vector guard rejects non-CUDA vectors cleanly
+        cpu_vec = PETSc.Vec().createSeq(n_dofs)
+        with pytest.raises(PETSc.Error) as exc_info:
+            shell.mat.mult(cpu_vec, y_e)
+        assert isinstance(exc_info.value.__cause__, TypeError)
+        assert "VECCUDA" in str(exc_info.value.__cause__)
+
+        cpu_vec.destroy()
+        v_vec.destroy()
+        d_vec.destroy()
+        x_e.destroy()
+        y_e.destroy()
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+@pytest.mark.parametrize("pc_mode", ["jacobi", "chebyshev_jacobi"])
+def test_gpu_resident_cg_solve_with_inhomogeneous_dirichlet_lifting(
+    tmp_path: Path,
+    pc_mode: str,
+) -> None:
+    coords, coord_dm = _unit_cube_tets(3, 3, 3)
+    ct = basix.CellType.tetrahedron
+    dofmap, dof_coords = _build_lagrange_dofmap(coords, coord_dm, ct, degree=2)
+    n_dofs = dof_coords.shape[0]
+    bc_dofs = _boundary_dofs_box(dof_coords)
+
+    domain = ufl.Mesh(basix.ufl.element("Lagrange", "tetrahedron", 1, shape=(3,)))
+    V = ufl.FunctionSpace(domain, basix.ufl.element("Lagrange", "tetrahedron", 2))
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    a = ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
+
+    opts = CompileOptions(cache_dir=tmp_path)
+    with (
+        MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc_dofs) as mesh,
+        CufcMatShell(a, mesh, compile_options=opts) as shell,
+    ):
+        A_ref = _assemble_scalar_reference(
+            coords,
+            coord_dm,
+            dofmap,
+            ct,
+            2,
+            kappa_vals=np.ones(n_dofs),
+            alpha=0.0,
+            quad_degree=shell.action_op.ir.quadrature.degree,
+        )
+        # Manufactured quadratic solution u_exact = x^2 + 2 y^2 - 0.5 z^2 + x*y + 1
+        # (lies strictly in P2, so discrete FEM solution matches u_exact up to solver tol!)
+        x_c, y_c, z_c = dof_coords[:, 0], dof_coords[:, 1], dof_coords[:, 2]
+        u_exact = x_c**2 + 2.0 * y_c**2 - 0.5 * z_c**2 + x_c * y_c + 1.0
+        b_raw = A_ref @ u_exact
+
+        u_gpu, b_gpu = shell.create_vecs()
+        g_gpu = create_cuda_vec(n_dofs)
+        b_gpu.setArray(b_raw)
+        g_gpu.setArray(u_exact)
+
+        # Lift inhomogeneous Dirichlet BCs completely on GPU!
+        shell.lift_rhs(b_gpu, g_gpu)
+
+        ksp = PETSc.KSP().create(comm=PETSc.COMM_SELF)
+        ksp.setOperators(shell.mat)
+        ksp.setType(PETSc.KSP.Type.CG)
+        ksp.setTolerances(rtol=1e-11, atol=1e-13, max_it=500)
+        pc = ksp.getPC()
+        if pc_mode == "jacobi":
+            pc.setType(PETSc.PC.Type.JACOBI)
+        else:
+            pc.setType(PETSc.PC.Type.KSP)
+            sub_ksp = pc.getKSP()
+            sub_ksp.setType(PETSc.KSP.Type.CHEBYSHEV)
+            sub_ksp.setTolerances(max_it=3)
+            sub_ksp.getPC().setType(PETSc.PC.Type.JACOBI)
+        ksp.setUp()
+
+        u_gpu.zeroEntries()
+        ksp.solve(b_gpu, u_gpu)
+        assert ksp.getConvergedReason() > 0, f"KSP failed: {ksp.getConvergedReason()}"
+
+        u_sol = u_gpu.getArray(readonly=True)
+        np.testing.assert_allclose(u_sol, u_exact, rtol=1e-9, atol=1e-9)
+
+        ksp.destroy()
+        u_gpu.destroy()
+        b_gpu.destroy()
+        g_gpu.destroy()
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+def test_nonsymmetric_gmres_and_transpose(tmp_path: Path) -> None:
+    coords, coord_dm = _unit_square_triangles(5, 5)
+    ct = basix.CellType.triangle
+    dofmap, dof_coords = _build_lagrange_dofmap(coords, coord_dm, ct, degree=2)
+    n_dofs = dof_coords.shape[0]
+    bc_dofs = _boundary_dofs_box(dof_coords)
+
+    domain = ufl.Mesh(basix.ufl.element("Lagrange", "triangle", 1, shape=(2,)))
+    V = ufl.FunctionSpace(domain, basix.ufl.element("Lagrange", "triangle", 2))
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    vel = ufl.as_vector([1.5, -0.8])
+    a = (ufl.inner(ufl.grad(u), ufl.grad(v)) + ufl.dot(vel, ufl.grad(u)) * v) * ufl.dx
+
+    opts = CompileOptions(cache_dir=tmp_path)
+    with (
+        MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc_dofs) as mesh,
+        CufcMatShell(a, mesh, compile_options=opts) as shell,
+    ):
+        x_gpu, y_gpu = shell.create_vecs()
+        z_gpu = create_cuda_vec(n_dofs)
+        rng = np.random.default_rng(77)
+        x_np = rng.standard_normal(n_dofs)
+        z_np = rng.standard_normal(n_dofs)
+        x_gpu.setArray(x_np)
+        z_gpu.setArray(z_np)
+
+        # Verify lazy MATOP_MULT_TRANSPOSE: <A x, z> == <x, A^T z>
+        shell.mat.mult(x_gpu, y_gpu)
+        lhs = y_gpu.dot(z_gpu)
+        shell.mat.multTranspose(z_gpu, y_gpu)
+        rhs = x_gpu.dot(y_gpu)
+        np.testing.assert_allclose(lhs, rhs, rtol=1e-12)
+
+        # Solve A u = A x_true via GMRES + Jacobi on GPU
+        b_gpu = create_cuda_vec(n_dofs)
+        shell.mat.mult(x_gpu, b_gpu)
+
+        ksp = PETSc.KSP().create(comm=PETSc.COMM_SELF)
+        ksp.setOperators(shell.mat)
+        ksp.setType(PETSc.KSP.Type.GMRES)
+        ksp.getPC().setType(PETSc.PC.Type.JACOBI)
+        ksp.setTolerances(rtol=1e-13, atol=1e-14, max_it=500)
+        ksp.setUp()
+        y_gpu.zeroEntries()
+        ksp.solve(b_gpu, y_gpu)
+        assert ksp.getConvergedReason() > 0
+        np.testing.assert_allclose(y_gpu.getArray(readonly=True), x_np, rtol=1e-9, atol=1e-9)
+
+        ksp.destroy()
+        b_gpu.destroy()
+        x_gpu.destroy()
+        y_gpu.destroy()
+        z_gpu.destroy()
+
+
+@pytest.mark.gpu
+@pytest.mark.petsc
+def test_zero_host_device_transfers_during_kspsolve(tmp_path: Path) -> None:
+    """Run PETSc CG+Jacobi with -log_view and verify zero CpuToGpu/GpuToCpu copies in KSPSolve."""
+    script = f"""
+import basix, basix.ufl, numpy as np, ufl
+from pathlib import Path
+import petsc4py
+petsc4py.init(["test", "-log_view"])
+from petsc4py import PETSc
+from cufc import CompileOptions, MeshGPU
+from cufc.petsc import CufcMatShell
+from tests.correctness.test_simplex_mvp import _build_lagrange_dofmap, _unit_square_triangles
+
+coords, coord_dm = _unit_square_triangles(6, 6)
+dofmap, dof_coords = _build_lagrange_dofmap(coords, coord_dm, basix.CellType.triangle, 2)
+n_dofs = dof_coords.shape[0]
+mins, maxs = dof_coords.min(axis=0), dof_coords.max(axis=0)
+bc = np.where(
+    (dof_coords[:, 0] <= mins[0] + 1e-6) | (dof_coords[:, 0] >= maxs[0] - 1e-6) |
+    (dof_coords[:, 1] <= mins[1] + 1e-6) | (dof_coords[:, 1] >= maxs[1] - 1e-6)
+)[0].astype(np.int32)
+
+dom = ufl.Mesh(basix.ufl.element("Lagrange", "triangle", 1, shape=(2,)))
+V = ufl.FunctionSpace(dom, basix.ufl.element("Lagrange", "triangle", 2))
+u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+a = ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
+
+with MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc) as mesh, \\
+     CufcMatShell(a, mesh, compile_options=CompileOptions(cache_dir=Path("{tmp_path}"))) as shell:
+    x, b = shell.create_vecs()
+    b.set(1.0)
+    x.set(0.0)
+    ksp = PETSc.KSP().create(comm=PETSc.COMM_SELF)
+    ksp.setOperators(shell.mat)
+    ksp.setType(PETSc.KSP.Type.CG)
+    ksp.getPC().setType(PETSc.PC.Type.JACOBI)
+    ksp.setTolerances(rtol=1e-10, max_it=200)
+    ksp.setUp()
+    # Warm up so device vectors are already on GPU before timed solve stage
+    ksp.solve(b, x)
+    stage = PETSc.Log.Stage("GPU_SOLVE_ONLY")
+    stage.push()
+    x.set(0.0)
+    ksp.solve(b, x)
+    stage.pop()
+    assert ksp.getConvergedReason() > 0
+    ksp.destroy(); x.destroy(); b.destroy()
+"""
+    import os
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    out = res.stdout
+    # Locate the GPU_SOLVE_ONLY stage section and verify MatMult has 0 CpuToGpu and 0 GpuToCpu
+    marker = "Event Stage 1: GPU_SOLVE_ONLY"
+    assert marker in out, out
+    stage_text = out.split(marker, 1)[1]
+    matmult_lines = [ln for ln in stage_text.splitlines() if ln.strip().startswith("MatMult ")]
+    assert matmult_lines, stage_text
+    # Trailing -log_view columns: CpuToGpu_Count, CpuToGpu_Size, GpuToCpu_Count, GpuToCpu_Size, %F
+    tokens = matmult_lines[0].split()
+    # Columns near the end: count_c2g, size_c2g, count_g2c, size_g2c, pct_gpu
+    c2g_count = int(tokens[-5])
+    g2c_count = int(tokens[-3])
+    assert c2g_count == 0, f"Unexpected CpuToGpu copies in MatMult: {matmult_lines[0]}"
+    assert g2c_count == 0, f"Unexpected GpuToCpu copies in MatMult: {matmult_lines[0]}"

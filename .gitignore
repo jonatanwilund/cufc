@@ -1,0 +1,28 @@
+# Python & uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# CUDA / Profiling artifacts
+*.cubin
+*.ptx
+*.fatbin
+*.ncu-rep
+*.nsys-rep
+*.sqlite
+*.qdstrm
+sanitizer.*.log
+
+# Local caches, simulation output & OS
+.cufc_cache/
+output/
+.DS_Store
+*.swp
