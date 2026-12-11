@@ -169,6 +169,7 @@ class CufcBlockJacobiPC:
         coeff_dofmaps: dict[int, Any] | None = None,
         constants_buffer: Any | None = None,
         state_vec_getter: Callable[[], tuple[int, Any]] | None = None,
+        dynamic_vecs_getter: Callable[[], dict[int, Any]] | None = None,
         max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
         warn_on_spills: bool = False,
@@ -184,6 +185,7 @@ class CufcBlockJacobiPC:
         self.scalar_type = scalar_type
         self._stream = get_petsc_stream()
         self._state_vec_getter = state_vec_getter
+        self._dynamic_vecs_getter = dynamic_vecs_getter
 
         self.block_diag_op: MatrixFreeOperator = compile_form(
             bilinear_form,
@@ -232,6 +234,7 @@ class CufcBlockJacobiPC:
         self._n_sc_arg = np.int32(n_sc)
         self._cc = _import_cuda_core()
         self._last_mat_state: int = -1
+        self._inv_scale: float = 1.0
         self._ctx = _BlockJacobiContext(self)
         self._destroyed = False
 
@@ -246,12 +249,17 @@ class CufcBlockJacobiPC:
         self._bound_bdiag = None
         self._last_mat_state = -1
 
+    def _resolve_dynamic_vecs(self) -> dict[int, Any]:
+        if self._dynamic_vecs_getter is not None:
+            return self._dynamic_vecs_getter()
+        if self._state_vec_getter is not None:
+            st_idx, u_vec = self._state_vec_getter()
+            return {st_idx: u_vec}
+        return {}
+
     def _get_bound(self) -> BoundOperator:
         if self._bound_bdiag is None:
-            dyn: tuple[int, ...] = ()
-            if self._state_vec_getter is not None:
-                st_idx, _ = self._state_vec_getter()
-                dyn = (st_idx,)
+            dyn = tuple(sorted(self._resolve_dynamic_vecs().keys()))
             self._bound_bdiag = self.block_diag_op.bind(
                 self.mesh,
                 coeff_buffers=self._coeff_bufs,
@@ -269,18 +277,22 @@ class CufcBlockJacobiPC:
             return
 
         bound = self._get_bound()
-        if self._state_vec_getter is not None:
-            st_idx, u_vec = self._state_vec_getter()
-            hu = u_vec.getCUDAHandle("r")
+        dyn_vecs = self._resolve_dynamic_vecs()
+        if dyn_vecs:
+            handles: list[tuple[int, Any, Any]] = []
             try:
+                for idx, vec in dyn_vecs.items():
+                    handles.append((idx, vec, vec.getCUDAHandle("r")))
+                cptrs = {idx: int(h) for idx, _, h in handles}
                 bound.launch(
                     self._stream,
                     y_ptr=self._d_blocks,
-                    coeff_ptrs={st_idx: int(hu)},
+                    coeff_ptrs=cptrs,
                     zero_output=True,
                 )
             finally:
-                u_vec.restoreCUDAHandle(hu, "r")
+                for _, vec, h in reversed(handles):
+                    vec.restoreCUDAHandle(h, "r")
         else:
             bound.launch(self._stream, y_ptr=self._d_blocks, zero_output=True)
 
@@ -311,6 +323,8 @@ class CufcBlockJacobiPC:
         finally:
             y.restoreCUDAHandle(hy, "w")
             x.restoreCUDAHandle(hx, "r")
+        if self._inv_scale != 1.0:
+            y.scale(self._inv_scale)
 
     def destroy(self) -> None:
         if self._destroyed:

@@ -10,6 +10,7 @@ from cufc.petsc.ghost_scatter import (
 from cufc.petsc.matshell import CufcMatShell
 from cufc.petsc.pmultigrid import CufcPMultigrid, CufcPTransferMat
 from cufc.petsc.snes import CufcSNESProblem
+from cufc.petsc.ts import CufcTSProblem
 from cufc.petsc.vec_interop import (
     create_cuda_vec,
     get_petsc_stream,
@@ -24,6 +25,7 @@ __all__ = [
     "CufcPMultigrid",
     "CufcPTransferMat",
     "CufcSNESProblem",
+    "CufcTSProblem",
     "DistributedCufcMatShell",
     "GhostPartition",
     "create_cuda_vec",

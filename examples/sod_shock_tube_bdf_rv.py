@@ -1,21 +1,23 @@
-"""2D Compressible Euler Sod Shock-Tube with GPU BDF2 + Residual-Based Artificial Viscosity.
+"""2D Compressible Euler Sod Shock-Tube with GPU PETSc TS + Residual-Based Artificial Viscosity.
 
 Solves Part III (Problem 3.2 & Optional Problem 3.5) of the Applied CFD project on
-Omega = (0, 1) x (0, 0.2) 100% on the GPU using cufc + PETSc matrix-free SNES:
+Omega = (0, 1) x (0, 0.2) 100% on the GPU using cufc + PETSc matrix-free TS (CufcTSProblem):
 
     dU/dt + div(F(U)) = 0,   U = (rho, rho*u, rho*v, E)^T,   gamma = 1.4
 
 Features:
-  - Variable-step BDF2 implicit time integration (BDF1 bootstrap on step 0)
+  - PETSc TS implicit time integration (`--ts bdf|beuler|cn|rosw|arkimex|dirk`, default BDF2)
+    with CFL stepping (`--adapt none`) or PETSc adaptive error control (`--adapt basic`)
+  - Weak boundary conditions (`--bc weak`, default: IBP + Lax-Friedrichs far-field & slip wall)
   - GPU-resident residual-based artificial viscosity eps_K = min(eps_K^L, eps_K^RV)
-  - Zero per-step host-device field round-trips (BDF history, CFL/positivity reductions,
-    nodal fluxes, and cellwise RV indicator all execute on GPU)
+  - Zero per-step host-device field round-trips (dU/dt, CFL/positivity reductions, nodal fluxes,
+    and cellwise RV indicator all execute on GPU)
   - Supports GPU Point-Block Jacobi (`--pc bjacobi`, 4x4 nodal blocks) or scalar Jacobi,
-    BiCGSTAB / GMRES, and Eisenstat-Walker inexact Newton (`--ew`)
+    BiCGSTAB / GMRES, Eisenstat-Walker (`--no-ew`), and fixed `--ksp-rtol`
   - Binary VTK XML (.pvd / .vtu) time-series export for ParaView
 
 Example:
-    uv run python examples/sod_shock_tube_bdf_rv.py --nx 160 --ny 32 --c-rv 2.0
+    uv run python examples/sod_shock_tube_bdf_rv.py --nx 200 --ny 40 --cfl 1.414 --ts bdf
 """
 
 from __future__ import annotations
@@ -34,7 +36,7 @@ from petsc4py import PETSc  # type: ignore[import-untyped]
 
 from cufc import MeshGPU, compile_cuda_kernel
 from cufc.jit.nvrtc_backend import from_device, to_device
-from cufc.petsc import CufcSNESProblem
+from cufc.petsc import CufcTSProblem
 from cufc.petsc.vec_interop import get_petsc_stream
 
 GAMMA = 1.4
@@ -70,35 +72,20 @@ __device__ __forceinline__ double atomicMinDouble(double* addr, double val) {
 }
 
 extern "C" __global__ void __launch_bounds__(256)
-cufc_sod_bdf_history(
+cufc_sod_update_dudt(
     int n_dofs,
-    double c_curr,
-    double c_prev,
-    const double* __restrict__ u_curr,
-    const double* __restrict__ u_prev,
-    double* __restrict__ u_hist
-) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n_dofs) {
-        u_hist[i] = fma(c_curr, u_curr[i], c_prev * u_prev[i]);
-    }
-}
-
-extern "C" __global__ void __launch_bounds__(256)
-cufc_sod_post_step(
-    int n_dofs,
-    double alpha0,
     double inv_dt,
     const unsigned char* __restrict__ bc_mask,
-    double* __restrict__ u_next,
-    const double* __restrict__ u_hist,
+    double* __restrict__ u_curr,
+    double* __restrict__ u_prev,
     double* __restrict__ du_dt
 ) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n_dofs) {
-        double un = (bc_mask != nullptr && bc_mask[i]) ? 0.0 : u_next[i];
-        u_next[i] = un;
-        du_dt[i] = fma(alpha0, un, u_hist[i]) * inv_dt;
+        const double un = (bc_mask != nullptr && bc_mask[i]) ? 0.0 : u_curr[i];
+        u_curr[i] = un;
+        du_dt[i] = (un - u_prev[i]) * inv_dt;
+        u_prev[i] = un;
     }
 }
 
@@ -630,7 +617,7 @@ def exact_sod_solution(
 
 
 # ---------------------------------------------------------------------------
-# Main 100% GPU-Resident BDF2 + Residual-Viscosity Driver
+# Main 100% GPU-Resident PETSc TS + Residual-Viscosity Driver
 # ---------------------------------------------------------------------------
 
 
@@ -645,9 +632,13 @@ def run_sod_simulation(
     c_rv: float = 2.0,
     viscosity_mode: Literal["rv", "low"] = "rv",
     bc_mode: Literal["weak", "strong"] = "weak",
+    ts_type: Literal["bdf", "beuler", "cn", "rosw", "arkimex", "dirk"] = "bdf",
+    bdf_order: int = 2,
+    adapt_type: Literal["none", "basic"] = "none",
     ksp_type: Literal["bcgs", "gmres"] = "bcgs",
     pc_type: Literal["bjacobi", "jacobi"] = "bjacobi",
     use_ew: bool = True,
+    ksp_rtol: float | None = None,
     save_every: int = 5,
     out_dir: Path = Path("output/sod_bdf_rv"),
 ) -> None:
@@ -673,7 +664,7 @@ def run_sod_simulation(
     else:
         bc_dofs = None
 
-    # UFL residual form for variable-step BDF1 / BDF2
+    # Continuous-time UFL DAE residual F(t, U, U_dot; W) = 0 (time integration via PETSc TS!)
     el_mesh = basix.ufl.element("Lagrange", cell_type, 1, shape=(2,))
     el_u = basix.ufl.element("Lagrange", cell_type, 1, shape=(4,))
     el_eps = basix.ufl.element("DG", cell_type, 0)
@@ -681,13 +672,10 @@ def run_sod_simulation(
     V_U = ufl.FunctionSpace(domain, el_u)
     V_eps = ufl.FunctionSpace(domain, el_eps)
 
-    U = ufl.Coefficient(V_U)  # index 0: unknown state U^{n+1}
-    U_hist = ufl.Coefficient(V_U)  # index 1: BDF history combination (GPU-resident)
-    eps_coeff = ufl.Coefficient(V_eps)  # index 2: cellwise DG0 viscosity eps_K (GPU-resident)
+    U = ufl.Coefficient(V_U)
+    U_dot = ufl.Coefficient(V_U)
+    eps_coeff = ufl.Coefficient(V_eps)
     W = ufl.TestFunction(V_U)
-
-    alpha0_c = ufl.Constant(domain)  # constant 0: BDF leading coefficient
-    dt_c = ufl.Constant(domain)  # constant 1: time step dt_n
 
     def _euler_flux(q: ufl.Coefficient) -> ufl.tensors.ListTensor:
         rho_q, mx_q, my_q, E_q = q[0], q[1], q[2], q[3]
@@ -712,13 +700,14 @@ def run_sod_simulation(
     U0 = prim_to_cons(rho0, np.zeros_like(rho0), np.zeros_like(rho0), p0)
     dg0_dofmap = np.arange(n_cells, dtype=np.int32)[:, None]
 
-    coeff_arrays_init: dict[int, npt.NDArray[np.float64]] = {
-        1: -U0.ravel(),
-        2: np.zeros(n_cells, dtype=np.float64),
+    coeff_arrays_init: dict[int | ufl.Coefficient, npt.NDArray[np.float64]] = {
+        eps_coeff: np.zeros(n_cells, dtype=np.float64),
     }
+    lam_bc_c: ufl.Constant | None = None
+    init_constants: dict[ufl.Constant, float] | None = None
     if bc_mode == "weak":
-        U_b = ufl.Coefficient(V_U)  # index 3: constant far-field boundary state U0
-        lam_bc_c = ufl.Constant(domain)  # constant 2: Lax-Friedrichs boundary wave speed
+        U_b = ufl.Coefficient(V_U)
+        lam_bc_c = ufl.Constant(domain)
         n = ufl.FacetNormal(domain)
         F_b = _euler_flux(U_b)
         p_u = (GAMMA - 1.0) * (U[3] - 0.5 * (U[1] * U[1] + U[2] * U[2]) / U[0])
@@ -727,24 +716,26 @@ def run_sod_simulation(
         is_wall = ufl.gt(abs(n[1]), 0.5)
         Fn_bc = ufl.as_vector([ufl.conditional(is_wall, Fn_wall[k], Fn_far[k]) for k in range(4)])
         ds_q = ufl.ds(metadata={"quadrature_degree": 3})
-        residual_form = (
-            ufl.inner(alpha0_c * U + U_hist, W)
-            + dt_c
-            * (-ufl.inner(F_flux, ufl.grad(W)) + eps_coeff * ufl.inner(ufl.grad(U), ufl.grad(W)))
-        ) * dx_q + dt_c * ufl.inner(Fn_bc, W) * ds_q
-        coeff_arrays_init[3] = U0.ravel()
-        init_constants = [1.0, 1e-4, float(np.sqrt(GAMMA))]
+        ifunction_form = (
+            ufl.inner(U_dot, W)
+            - ufl.inner(F_flux, ufl.grad(W))
+            + eps_coeff * ufl.inner(ufl.grad(U), ufl.grad(W))
+        ) * dx_q + ufl.inner(Fn_bc, W) * ds_q
+        coeff_arrays_init[U_b] = U0.ravel()
+        init_constants = {lam_bc_c: float(np.sqrt(GAMMA))}
     else:
-        residual_form = (
-            ufl.inner(alpha0_c * U + U_hist, W)
-            + dt_c
-            * (ufl.inner(ufl.div(F_flux), W) + eps_coeff * ufl.inner(ufl.grad(U), ufl.grad(W)))
+        ifunction_form = (
+            ufl.inner(U_dot, W)
+            + ufl.inner(ufl.div(F_flux), W)
+            + eps_coeff * ufl.inner(ufl.grad(U), ufl.grad(W))
         ) * dx_q
-        init_constants = [1.0, 1e-4]
 
+    ts_label = f"BDF{bdf_order}" if ts_type == "bdf" else ts_type.upper()
+    eff_ew = use_ew and (ksp_rtol is None)
+    tol_label = f"rtol={ksp_rtol:.0e}" if ksp_rtol is not None else ("EW" if eff_ew else "1e-6")
     print(
-        f"Sod Shock-Tube (100% GPU BDF2 + {viscosity_mode.upper()} | BC={bc_mode.upper()} | "
-        f"{ksp_type.upper()} + {pc_type.upper()}{' + EW' if use_ew else ''}) | "
+        f"Sod Shock-Tube (100% GPU PETSc TS={ts_label} + {viscosity_mode.upper()} | "
+        f"BC={bc_mode.upper()} | {ksp_type.upper()} + {pc_type.upper()} + {tol_label}) | "
         f"{cell_type} {nx}x{ny} ({n_cells} cells, {n_nodes} nodes, {n_dofs} DOFs)"
     )
 
@@ -752,37 +743,41 @@ def run_sod_simulation(
     with MeshGPU(coords, cells, cells, block_size=4, bc_dofs=bc_dofs) as mesh:
         if ext_facets is not None:
             mesh.set_exterior_facets(ext_facets)
-        with CufcSNESProblem(
-            residual_form,
+        with CufcTSProblem(
+            ifunction_form,
             U,
+            U_dot,
             mesh,
             coeff_arrays=coeff_arrays_init,
-            coeff_dofmaps={2: dg0_dofmap},
+            coeff_dofmaps={eps_coeff: dg0_dofmap},
             constants=init_constants,
+            ts_type=ts_type,
+            bdf_order=bdf_order,
+            adapt_type=adapt_type,
             warn_on_spills=False,
         ) as prob:
-            # Configure PETSc SNES + KSP + PC (GPU Point-Block Jacobi or Scalar Jacobi)
+            ts = prob.ts
             snes = prob.snes
             snes.setType(PETSc.SNES.Type.NEWTONLS)
             snes.getLineSearch().setType("bt")
             snes.setTolerances(rtol=1e-8, atol=1e-11, max_it=20)
-            if use_ew:
+            if eff_ew:
                 snes.setUseEW(True)
-            ksp = snes.getKSP()
+            ksp = prob.ksp
             ksp.setType(ksp_type)
-            ksp.setTolerances(rtol=1e-4 if use_ew else 1e-6, atol=1e-12, max_it=120)
+            eff_rtol = ksp_rtol if ksp_rtol is not None else (1e-4 if eff_ew else 1e-6)
+            ksp.setTolerances(rtol=eff_rtol, atol=1e-12, max_it=120)
             bj_pc = (
                 prob.attach_block_jacobi(ksp.getPC())
                 if pc_type == "bjacobi"
                 else (ksp.getPC().setType(PETSc.PC.Type.JACOBI), None)[1]
             )
+            if adapt_type != "none":
+                ts.setTolerances(rtol=1e-4, atol=1e-6)
 
-            # Compile lightweight GPU BDF/RV helper kernels
-            ker_bdf_hist = compile_cuda_kernel(
-                _GPU_SOD_HELPERS, "cufc_sod_bdf_history", block_size=256, warn_on_spills=False
-            )
-            ker_post = compile_cuda_kernel(
-                _GPU_SOD_HELPERS, "cufc_sod_post_step", block_size=256, warn_on_spills=False
+            # Compile lightweight GPU RV helper kernels
+            ker_dudt = compile_cuda_kernel(
+                _GPU_SOD_HELPERS, "cufc_sod_update_dudt", block_size=256, warn_on_spills=False
             )
             ker_init_st = compile_cuda_kernel(
                 _GPU_SOD_HELPERS, "cufc_sod_init_stats", block_size=256, warn_on_spills=False
@@ -808,9 +803,10 @@ def run_sod_simulation(
             bj_info = f", bdiag: {_op_stat(bj_pc.block_diag_op)}" if bj_pc is not None else ""
             print(
                 f"Compiled GPU kernels in {dt_compile:.2f}s | "
-                f"res: {_op_stat(prob.residual_op)} ({prob.residual_op.plan.strategy.value}), "
-                f"jac: {_op_stat(prob.jac_action_op)} ({prob.jac_action_op.plan.strategy.value}), "
-                f"diag: {_op_stat(prob.jac_diag_op)}{bj_info}"
+                f"ifunc: {_op_stat(prob.ifunction_op)} ({prob.ifunction_op.plan.strategy.value}), "
+                f"ijac: {_op_stat(prob.ijac_action_op)} "
+                f"({prob.ijac_action_op.plan.strategy.value}), "
+                f"diag: {_op_stat(prob.ijac_diag_op)}{bj_info}"
             )
 
             stream = get_petsc_stream()
@@ -829,22 +825,21 @@ def run_sod_simulation(
             d_stats = dev.allocate(16 * 8, stream=stream)
             d_u_prev = to_device(U0.ravel(), device=dev, stream=stream)
 
-            d_u_hist = prob.get_coefficient_buffer(1)
-            d_eps = prob.get_coefficient_buffer(2)
+            d_eps = prob.get_coefficient_buffer(eps_coeff)
             d_bc_mask: Any = mesh.d_bc_mask if mesh.d_bc_mask is not None else np.uint64(0)
 
             u_vec = prob.create_vec()
             u_vec.setArray(U0.ravel())
-            u_curr_copy = prob.create_vec()
-            u_vec.copy(u_curr_copy)
 
             grid_dofs = (n_dofs + 255) // 256
             grid_nodes = (n_nodes + 255) // 256
             grid_cells = (n_cells + 255) // 256
 
-            def _gpu_compute_viscosities(use_rv: bool) -> tuple[float, float, float, float]:
+            def _gpu_compute_viscosities(
+                vec: Any, use_rv: bool
+            ) -> tuple[float, float, float, float]:
                 """Run 100% GPU viscosity & CFL/positivity update; D2H only 16 scalars (128 B)."""
-                hu = u_vec.getCUDAHandle("r")
+                hu = vec.getCUDAHandle("r")
                 try:
                     u_ptr = np.uint64(int(hu))
                     ker_init_st.launch(stream, 1, 1, d_stats)
@@ -887,140 +882,128 @@ def run_sod_simulation(
                         d_stats,
                     )
                 finally:
-                    u_vec.restoreCUDAHandle(hu, "r")
+                    vec.restoreCUDAHandle(hu, "r")
                 prob.jac_mat.stateIncrease()
                 st = from_device(d_stats, (16,), np.float64, stream=stream)
                 return float(st[4]), float(st[5]), float(st[6]), float(st[13]) / n_cells * 100.0
 
             pvd_entries: list[tuple[float, str]] = []
+            state_box: dict[str, float | int] = {
+                "t_prev": 0.0,
+                "min_rho": 0.125,
+                "min_p": 0.1,
+                "frac_rv": 0.0,
+                "prev_snes_its": 0,
+                "prev_ksp_its": 0,
+                "total_ksp_its": 0,
+            }
 
-            def _save_snapshot(step_idx: int, t_val: float) -> None:
+            def _save_snapshot(step_idx: int, t_val: float, vec: Any) -> None:
                 fname = f"sod_{step_idx:04d}.vtu"
-                U_host = u_vec.getArray(readonly=True).reshape(n_nodes, 4).copy()
+                U_host = vec.getArray(readonly=True).reshape(n_nodes, 4).copy()
                 eps_h = from_device(d_eps, (n_cells,), np.float64, stream=stream)
                 elow_h = from_device(d_eps_low, (n_cells,), np.float64, stream=stream)
                 erv_h = from_device(d_eps_rv, (n_cells,), np.float64, stream=stream)
                 write_vtu(out_dir / fname, coords, cells, cell_type, U_host, eps_h, elow_h, erv_h)
                 pvd_entries.append((t_val, fname))
 
-            # Step 0 initial viscosity & snapshot
-            max_speed, min_rho, min_p, frac_rv = _gpu_compute_viscosities(use_rv=False)
-            _save_snapshot(0, 0.0)
+            def _pre_step(ts_obj: Any) -> None:
+                step_num = ts_obj.getStepNumber()
+                u_sol = ts_obj.getSolution()
+                max_speed, min_rho, min_p, frac_rv = _gpu_compute_viscosities(
+                    u_sol, use_rv=(step_num > 0 and viscosity_mode == "rv")
+                )
+                if min_rho <= 0.0 or min_p <= 0.0:
+                    raise RuntimeError(
+                        f"Positivity violated before step {step_num + 1}: "
+                        f"min(rho)={min_rho}, min(p)={min_p}"
+                    )
+                state_box["min_rho"] = min_rho
+                state_box["min_p"] = min_p
+                state_box["frac_rv"] = frac_rv
+                t_now = float(ts_obj.getTime())
+                state_box["t_prev"] = t_now
+                if adapt_type == "none":
+                    dt_cfl = min(cfl * h_min / max_speed, max(t_end - t_now, 1e-12))
+                    ts_obj.setTimeStep(dt_cfl)
+                if lam_bc_c is not None:
+                    prob.update_constants({lam_bc_c: max_speed})
 
-            t_curr = 0.0
-            dt_prev = 0.0
-            step = 0
-            total_newton_its = 0
-            total_ksp_its = 0
+            def _post_step(ts_obj: Any) -> None:
+                t_now = float(ts_obj.getTime())
+                dt_taken = max(t_now - float(state_box["t_prev"]), 1e-15)
+                u_sol = ts_obj.getSolution()
+                # Use read-only handle when no strong BC mask modifies u_sol; a "rw" handle
+                # bumps u_sol's PETSc state, which triggers TSBDF_Restart on every step!
+                hmode = "rw" if mesh.d_bc_mask is not None else "r"
+                hu = u_sol.getCUDAHandle(hmode)
+                try:
+                    ker_dudt.launch(
+                        stream,
+                        grid_dofs,
+                        256,
+                        np.int32(n_dofs),
+                        np.float64(1.0 / dt_taken),
+                        d_bc_mask,
+                        np.uint64(int(hu)),
+                        d_u_prev,
+                        d_du_dt,
+                    )
+                finally:
+                    u_sol.restoreCUDAHandle(hu, hmode)
+                state_box["total_ksp_its"] = int(ts_obj.getKSPIterations())
+
+            def _monitor(ts_obj: Any, step_idx: int, t_val: float, vec: Any) -> None:
+                if step_idx == 0:
+                    _gpu_compute_viscosities(vec, use_rv=False)
+                    _save_snapshot(0, 0.0, vec)
+                    return
+                if step_idx % save_every == 0 or t_val >= t_end - 1e-12:
+                    if t_val >= t_end - 1e-12:
+                        _, min_rho, min_p, frac_rv = _gpu_compute_viscosities(
+                            vec, use_rv=(viscosity_mode == "rv")
+                        )
+                        state_box["min_rho"] = min_rho
+                        state_box["min_p"] = min_p
+                        state_box["frac_rv"] = frac_rv
+                    _save_snapshot(step_idx, t_val, vec)
+                    cur_snes = int(ts_obj.getSNESIterations())
+                    cur_ksp = int(ts_obj.getKSPIterations())
+                    d_snes = cur_snes - int(state_box["prev_snes_its"])
+                    d_ksp = cur_ksp - int(state_box["prev_ksp_its"])
+                    state_box["prev_snes_its"] = cur_snes
+                    state_box["prev_ksp_its"] = cur_ksp
+                    dt_val = float(ts_obj.getTimeStep())
+                    print(
+                        f"  step={step_idx:4d}  t={t_val:.5f}  dt={dt_val:.2e}  "
+                        f"SNES+={d_snes:2d} (KSP+={d_ksp:3d})  "
+                        f"min(rho)={float(state_box['min_rho']):.4f}  "
+                        f"min(p)={float(state_box['min_p']):.4f}  "
+                        f"RV-active={float(state_box['frac_rv']):4.1f}%"
+                    )
+
+            ts.setPreStep(_pre_step)
+            ts.setPostStep(_post_step)
+            ts.setMonitor(_monitor)
+            ts.setTime(0.0)
+            ts.setMaxTime(t_end)
+            ts.setTimeStep(cfl * h_min / float(np.sqrt(GAMMA)))
+
             t_solve_start = time.perf_counter()
-
             try:
-                while t_curr < t_end - 1e-12:
-                    if step > 0:
-                        max_speed, min_rho, min_p, frac_rv = _gpu_compute_viscosities(
-                            use_rv=(viscosity_mode == "rv")
-                        )
-                        if min_rho <= 0.0 or min_p <= 0.0:
-                            raise RuntimeError(
-                                f"Positivity violated at step {step}: "
-                                f"min(rho)={min_rho}, min(p)={min_p}"
-                            )
-
-                    dt = min(cfl * h_min / max_speed, t_end - t_curr)
-                    if step == 0:
-                        alpha0 = 1.0
-                        c_curr, c_prev = -1.0, 0.0
-                    else:
-                        r = dt / dt_prev
-                        alpha0 = (1.0 + 2.0 * r) / (1.0 + r)
-                        c_curr = -(1.0 + r)
-                        c_prev = (r * r) / (1.0 + r)
-
-                    # Snapshot U^n on GPU before SNES overwrites u_vec with U^{n+1}
-                    u_vec.copy(u_curr_copy)
-                    hc = u_curr_copy.getCUDAHandle("r")
-                    try:
-                        ker_bdf_hist.launch(
-                            stream,
-                            grid_dofs,
-                            256,
-                            np.int32(n_dofs),
-                            np.float64(c_curr),
-                            np.float64(c_prev),
-                            np.uint64(int(hc)),
-                            d_u_prev,
-                            d_u_hist,
-                        )
-                    finally:
-                        u_curr_copy.restoreCUDAHandle(hc, "r")
-
-                    if bc_mode == "weak":
-                        prob.update_constants([alpha0, dt, max_speed])
-                    else:
-                        prob.update_constants([alpha0, dt])
-
-                    snes.solve(None, u_vec)
-                    reason = snes.getConvergedReason()
-                    if reason <= 0:
-                        raise RuntimeError(
-                            f"SNES failed at step {step + 1} (t={t_curr:.5f}, dt={dt:.3e}, "
-                            f"reason={reason})"
-                        )
-                    n_it = snes.getIterationNumber()
-                    k_it = snes.getLinearSolveIterations()
-                    total_newton_its += n_it
-                    total_ksp_its += k_it
-
-                    # Post-step on GPU: enforce strong mask (if any), compute dU/dt, shift U_prev
-                    hu = u_vec.getCUDAHandle("rw")
-                    hc = u_curr_copy.getCUDAHandle("r")
-                    try:
-                        ker_post.launch(
-                            stream,
-                            grid_dofs,
-                            256,
-                            np.int32(n_dofs),
-                            np.float64(alpha0),
-                            np.float64(1.0 / dt),
-                            d_bc_mask,
-                            np.uint64(int(hu)),
-                            d_u_hist,
-                            d_du_dt,
-                        )
-                        # Shift d_u_prev <- u_curr_copy purely on GPU
-                        ker_bdf_hist.launch(
-                            stream,
-                            grid_dofs,
-                            256,
-                            np.int32(n_dofs),
-                            np.float64(1.0),
-                            np.float64(0.0),
-                            np.uint64(int(hc)),
-                            d_u_prev,
-                            d_u_prev,
-                        )
-                    finally:
-                        u_curr_copy.restoreCUDAHandle(hc, "r")
-                        u_vec.restoreCUDAHandle(hu, "rw")
-
-                    dt_prev = dt
-                    t_curr += dt
-                    step += 1
-
-                    if step % save_every == 0 or t_curr >= t_end - 1e-12:
-                        if t_curr >= t_end - 1e-12:
-                            _, min_rho, min_p, frac_rv = _gpu_compute_viscosities(
-                                use_rv=(viscosity_mode == "rv")
-                            )
-                        _save_snapshot(step, t_curr)
-                        print(
-                            f"  step={step:4d}  t={t_curr:.5f}  dt={dt:.2e}  "
-                            f"SNES={n_it} (KSP={k_it:2d})  "
-                            f"min(rho)={min_rho:.4f}  min(p)={min_p:.4f}  "
-                            f"RV-active={frac_rv:4.1f}%"
-                        )
-
+                ts.solve(u_vec)
+                reason = ts.getConvergedReason()
+                if reason <= 0:
+                    raise RuntimeError(
+                        f"PETSc TS failed at step {ts.getStepNumber()} "
+                        f"(t={ts.getTime():.5f}, reason={reason})"
+                    )
                 elapsed = time.perf_counter() - t_solve_start
+                t_curr = float(ts.getTime())
+                steps_taken = int(ts.getStepNumber())
+                total_newton_its = int(ts.getSNESIterations())
+                total_ksp_its = int(ts.getKSPIterations())
+
                 pvd_path = out_dir / "sod.pvd"
                 write_pvd(pvd_path, pvd_entries)
 
@@ -1037,8 +1020,8 @@ def run_sod_simulation(
                 l1_p = float(np.trapezoid(np.abs(p_num - p_ex), x_line))
 
                 print(
-                    f"\nDone in {elapsed:.2f}s ({step} steps, {total_newton_its} Newton its, "
-                    f"{total_ksp_its} {ksp_type.upper()} its)."
+                    f"\nDone in {elapsed:.2f}s ({steps_taken} steps, "
+                    f"{total_newton_its} Newton its, {total_ksp_its} {ksp_type.upper()} its)."
                 )
                 print(
                     f"Centerline L1 error vs. exact Sod Riemann solution at T={t_curr:.4f}: "
@@ -1047,7 +1030,6 @@ def run_sod_simulation(
                 print(f"ParaView time series written to: {pvd_path.resolve()}")
             finally:
                 u_vec.destroy()
-                u_curr_copy.destroy()
                 for buf in (
                     d_cells,
                     d_hk,
@@ -1066,7 +1048,7 @@ def run_sod_simulation(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="100% GPU 2D Sod shock-tube Euler solver (BDF2 + RV via cufc)."
+        description="100% GPU 2D Sod shock-tube Euler solver (PETSc TS + RV via cufc)."
     )
     parser.add_argument("--nx", type=int, default=160, help="Cells in x (default: 160)")
     parser.add_argument("--ny", type=int, default=32, help="Cells in y (default: 32)")
@@ -1098,6 +1080,21 @@ def main() -> None:
         "or 'strong' (default: weak)",
     )
     parser.add_argument(
+        "--ts",
+        choices=("bdf", "beuler", "cn", "rosw", "arkimex", "dirk"),
+        default="bdf",
+        help="PETSc TS time integrator (default: bdf)",
+    )
+    parser.add_argument(
+        "--bdf-order", type=int, default=2, help="BDF order when --ts bdf (default: 2)"
+    )
+    parser.add_argument(
+        "--adapt",
+        choices=("none", "basic"),
+        default="none",
+        help="PETSc TSAdapt mode: 'none' (CFL-driven, default) or 'basic' (error-controlled)",
+    )
+    parser.add_argument(
         "--ksp", choices=("bcgs", "gmres"), default="bcgs", help="Krylov solver (default: bcgs)"
     )
     parser.add_argument(
@@ -1110,6 +1107,12 @@ def main() -> None:
         "--no-ew",
         action="store_true",
         help="Disable Eisenstat-Walker inexact Newton forcing terms",
+    )
+    parser.add_argument(
+        "--ksp-rtol",
+        type=float,
+        default=None,
+        help="Fixed inner KSP relative tolerance (disables Eisenstat-Walker when set)",
     )
     parser.add_argument(
         "--save-every", type=int, default=5, help="Save .vtu every N steps (default: 5)"
@@ -1129,9 +1132,13 @@ def main() -> None:
         c_rv=args.c_rv,
         viscosity_mode=args.viscosity,
         bc_mode=args.bc,
+        ts_type=args.ts,
+        bdf_order=args.bdf_order,
+        adapt_type=args.adapt,
         ksp_type=args.ksp,
         pc_type=args.pc,
         use_ew=not args.no_ew,
+        ksp_rtol=args.ksp_rtol,
         save_every=args.save_every,
         out_dir=args.out,
     )
