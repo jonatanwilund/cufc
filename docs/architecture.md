@@ -98,7 +98,8 @@ cufc/
 │   ├── unit/                       # Frontend, IR, register scheduler, strategy, JIT, autotune
 │   ├── correctness/                # Simplices, sum-fact p=1..7, PETSc KSP/TS, Euler weak BCs,
 │   │                               # p-multigrid, MPI overlap, CUDA Graphs
-│   └── convergence/                # Nonlinear SNES, mixed MatNest/FieldSplit, ds/dS SIPG DG
+│   ├── convergence/                # Nonlinear SNES, mixed MatNest/FieldSplit, ds/dS SIPG DG
+│   └── problems/                   # 8 canonical end-to-end PDE problem verification suites
 ├── benchmarks/
 │   └── ceed_bp.py                  # CEED BP1–BP6 GPU throughput & roofline benchmarks
 └── examples/
@@ -127,7 +128,7 @@ cufc/
 
 ## 4. Implementation Status & Future Extensions
 
-### Implemented (Verified with 172 Tests + `compute-sanitizer`)
+### Implemented (Verified with 196 Tests + `compute-sanitizer`)
 - Cell (`dx`), exterior facet (`ds`), and interior facet (`dS`) integrals on `triangle`, `quadrilateral`, `tetrahedron`, `hexahedron` (FP64 & FP32, affine and curved/non-affine geometry).
 - Two-way sum factorization for $p = 1 \dots 7$ (2D quads & 3D hexes, GL & collocated GLL), plus direct 1-thread/cell and sub-warp cooperative execution on all cell types.
 - Register-budget scheduler with rematerialization, `cuFuncGetAttribute` introspection, CUDA-event roofline telemetry (`benchmark_operator`), and persistent multi-strategy `autotune_form()`.

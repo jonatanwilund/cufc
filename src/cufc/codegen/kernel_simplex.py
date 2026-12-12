@@ -166,7 +166,7 @@ def _emit_one_thread_per_cell(
             for r in range(gdim):
                 lines.append(f"    const {ctype} X_{a}_{r} = coords[cv_{a} * {gdim} + {r}];")
 
-    # Affine geometry computed once per cell
+    # Affine Jacobian is constant across q: compute once per cell (x_phys still varies with q!)
     if ir.geometry.is_affine:
         lines.extend(
             emit_geometry_computation(
@@ -175,6 +175,8 @@ def _emit_one_thread_per_cell(
                 coord_load_expr="X_{a}_{r}",
                 q_expr="0",
                 indent="    ",
+                include_spatial_coord=False,
+                include_jacobian=True,
             )
         )
 
@@ -212,7 +214,7 @@ def _emit_one_thread_per_cell(
         lines.append("    #pragma unroll")
     lines.append(f"    for (int q = 0; q < {n_q}; ++q) {{")
 
-    if not ir.geometry.is_affine:
+    if not ir.geometry.is_affine or ir.geometry.needs_spatial_coord:
         lines.extend(
             emit_geometry_computation(
                 ir,
@@ -220,6 +222,8 @@ def _emit_one_thread_per_cell(
                 coord_load_expr="X_{a}_{r}",
                 q_expr="q",
                 indent="        ",
+                include_spatial_coord=True,
+                include_jacobian=not ir.geometry.is_affine,
             )
         )
 
@@ -462,7 +466,7 @@ def _emit_cooperative_cell_kernel(
 
     lines.append(f"    {sync_stmt}")
 
-    # Affine geometry computed once per thread from shared coords
+    # Affine Jacobian is constant across q: compute once per thread (x_phys still varies with q!)
     lines.append(f"    {ctype}* s_out = s_cell + {out_off};")
     lines.append("    if (active) {")
     if ir.geometry.is_affine:
@@ -473,13 +477,15 @@ def _emit_cooperative_cell_kernel(
                 coord_load_expr="s_coords[{a} * {gdim} + {r}]",
                 q_expr="0",
                 indent="        ",
+                include_spatial_coord=False,
+                include_jacobian=True,
             )
         )
 
     # Stage 2 (B) + Stage 3 (D): Quadrature-point parallel evaluation
     lines.append(f"        for (int q = tid; q < {n_q}; q += {tpc}) {{")
 
-    if not ir.geometry.is_affine:
+    if not ir.geometry.is_affine or ir.geometry.needs_spatial_coord:
         lines.extend(
             emit_geometry_computation(
                 ir,
@@ -487,6 +493,8 @@ def _emit_cooperative_cell_kernel(
                 coord_load_expr="s_coords[{a} * {gdim} + {r}]",
                 q_expr="q",
                 indent="            ",
+                include_spatial_coord=True,
+                include_jacobian=not ir.geometry.is_affine,
             )
         )
 
@@ -518,19 +526,21 @@ def _emit_cooperative_cell_kernel(
                     )
                     lines.append("            }")
 
-    dag_lines, expr_map = emit_scheduled_dag(
+    # Sink each Stage D output into __shared__ as soon as its root node is computed
+    # so ptxas can immediately free output registers on large multi-component DAGs.
+    root_sinks: dict[int, list[str]] = {}
+    for k, root_id in enumerate(ir.output_roots):
+        root_sinks.setdefault(root_id, []).append(f"s_out[q * {n_outputs} + {k}] = {{expr}};")
+
+    dag_lines, _ = emit_scheduled_dag(
         ir.qpoint_graph,
         plan.scheduled_graph,
         scalar_type,
         q_expr="q",
         indent="            ",
+        root_sinks=root_sinks,
     )
     lines.extend(dag_lines)
-
-    # Store Stage D outputs to shared memory for cooperative Stage B^T integration
-    roots = ir.output_roots
-    for k, root_id in enumerate(roots):
-        lines.append(f"            s_out[q * {n_outputs} + {k}] = {expr_map[root_id]};")
 
     lines.append("        }")
     lines.append("    }")

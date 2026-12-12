@@ -216,12 +216,17 @@ def _score_direct_strategies(
         coord_regs + coeff_regs + y_acc_regs + dag_sched_1tpc.peak_live_scalars
     )
     occ_1tpc = _estimate_occupancy(est_regs_1tpc, 128, 0, device_info)
-    spill_penalty_1tpc = 0.1 if est_regs_1tpc > 224 else 1.0
+    spill_penalty_1tpc = (
+        1.0 / (1.0 + 0.1 * (est_regs_1tpc - 224)) if est_regs_1tpc > 224 else 1.0
+    )
     score_1tpc = occ_1tpc * 1.0 * spill_penalty_1tpc
 
     # Candidate B: Sub-warp cooperative WARP_PER_CELL (tpc in {4, 8, 16, 32}, 2 __syncwarp()s)
+    # Stage D outputs are sunk eagerly to __shared__ as each root is produced, freeing root
+    # registers before later roots run; Stage B^T y_acc (out_bs) is live only after __syncwarp().
     sw_threads = tpc_opt * cpb
-    est_regs_coop = 18 + rps * (out_bs + n_outputs + dag_sched_coop.peak_live_scalars)
+    est_dag_coop = max(1, dag_sched_coop.peak_live_scalars - n_outputs // 2)
+    est_regs_coop = 18 + rps * max(out_bs, est_dag_coop)
     occ_coop = _estimate_occupancy(est_regs_coop, sw_threads, sw_smem, device_info)
     q_iters = max(1, (n_q + tpc_opt - 1) // tpc_opt)
     d_iters = max(1, (n_dofs + tpc_opt - 1) // tpc_opt)
@@ -229,7 +234,9 @@ def _score_direct_strategies(
     eta_d = n_dofs / (tpc_opt * d_iters)
     eta_lanes = 0.7 * eta_q + 0.3 * eta_d
     coop_overhead = 0.85
-    spill_penalty_coop = 0.1 if est_regs_coop > 224 else 1.0
+    spill_penalty_coop = (
+        1.0 / (1.0 + 0.1 * (est_regs_coop - 224)) if est_regs_coop > 224 else 1.0
+    )
     score_coop = occ_coop * eta_lanes * coop_overhead * spill_penalty_coop
 
     return cand_1tpc, score_1tpc, cand_subwarp, score_coop, cand_block

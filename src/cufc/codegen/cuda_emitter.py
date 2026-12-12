@@ -59,8 +59,10 @@ def emit_geometry_computation(
     coord_load_expr: str,
     q_expr: str,
     indent: str = "    ",
+    include_spatial_coord: bool = True,
+    include_jacobian: bool = True,
 ) -> list[str]:
-    """Emit CUDA statements computing ``J_{r}_{c}``, ``K_{r}_{c}``, and ``detJ``.
+    """Emit CUDA statements computing ``J_{r}_{c}``, ``K_{r}_{c}``, ``detJ``, and ``x_phys``.
 
     Parameters
     ----------
@@ -68,7 +70,11 @@ def emit_geometry_computation(
         Format template taking ``(a, r)`` (local coord node index, spatial dim) and returning
         a C++ expression for coordinate ``X[a, r]`` (e.g. ``"s_coords[{a} * {gdim} + {r}]"``).
     q_expr:
-        C++ expression for the quadrature point index (``"0"`` for affine cells).
+        C++ expression for the quadrature point index (``"0"`` for affine Jacobians).
+    include_spatial_coord:
+        Whether to emit ``x_phys_r`` (always varies with ``q`` even on affine simplices).
+    include_jacobian:
+        Whether to emit ``J``, ``detJ``, and ``K = J^{-1}``.
     """
     ctype = cpp_scalar_type(scalar_type)
     tdim = ir.tdim
@@ -77,15 +83,7 @@ def emit_geometry_computation(
     geom = ir.geometry
     lines: list[str] = []
 
-    if not (
-        geom.needs_jacobian
-        or geom.needs_jacobian_inv
-        or geom.needs_jacobian_det
-        or geom.needs_spatial_coord
-    ):
-        return lines
-
-    if geom.needs_spatial_coord:
+    if include_spatial_coord and geom.needs_spatial_coord:
         for r in range(gdim):
             terms = [
                 f"c_coord_val[({q_expr}) * {n_coord} + {a}] * "
@@ -94,7 +92,9 @@ def emit_geometry_computation(
             ]
             lines.append(f"{indent}const {ctype} x_phys_{r} = {' + '.join(terms)};")
 
-    if not (geom.needs_jacobian or geom.needs_jacobian_inv or geom.needs_jacobian_det):
+    if not include_jacobian or not (
+        geom.needs_jacobian or geom.needs_jacobian_inv or geom.needs_jacobian_det
+    ):
         return lines
 
     if gdim != tdim:
@@ -282,11 +282,15 @@ def emit_scheduled_dag(
     q_expr: str,
     quad_weight_expr: str | None = None,
     indent: str = "        ",
+    root_sinks: dict[int, list[str]] | None = None,
 ) -> tuple[list[str], dict[int, str]]:
     """Emit CUDA C++ statements for a register-scheduled ``ScalarGraph``.
 
     Nodes in ``scheduled.rematerialized_nodes`` are inlined at their use sites instead of
-    occupying persistent temporary registers.
+    occupying persistent temporary registers. When ``root_sinks`` maps a root ``node_id``
+    to format strings containing ``{expr}``, those sink statements (e.g. ``__shared__``
+    stores) are emitted immediately when the root is produced so its register can be freed
+    before subsequent roots are evaluated.
 
     Returns ``(statements, expr_map)`` where ``expr_map[node_id]`` is the C++ variable name
     or inline expression for every node in ``scheduled.order``.
@@ -300,6 +304,9 @@ def emit_scheduled_dag(
         node = graph.node(nid)
         if node.is_terminal:
             expr_map[nid] = _terminal_expr(node, scalar_type, q_expr, quad_weight_expr)
+            if root_sinks and nid in root_sinks:
+                for tmpl in root_sinks[nid]:
+                    lines.append(f"{indent}{tmpl.format(expr=expr_map[nid])}")
             continue
 
         arg_exprs = [expr_map[c] for c in node.args]
@@ -310,5 +317,8 @@ def emit_scheduled_dag(
             var = f"t_{nid}"
             lines.append(f"{indent}const {ctype} {var} = {rhs};")
             expr_map[nid] = var
+        if root_sinks and nid in root_sinks:
+            for tmpl in root_sinks[nid]:
+                lines.append(f"{indent}{tmpl.format(expr=expr_map[nid])}")
 
     return lines, expr_map

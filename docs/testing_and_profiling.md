@@ -8,7 +8,7 @@ This document describes **`cufc`**'s automated verification suite, built-in comp
 
 ## 1. Automated Test Suite (`tests/`)
 
-The test suite currently contains **172 automated tests** (unit + GPU correctness + PETSc integration):
+The test suite currently contains **196 active automated tests** (unit + GPU correctness + convergence + end-to-end PDE problem verification):
 
 ### Unit Tests (`tests/unit/`, CPU-runnable + JIT/auto-tuner GPU tests)
 - **[test_frontend.py](../tests/unit/test_frontend.py)**: UFL lowering (`action`, `adjoint`, `derivative`, `extract_blocks`), Basix tabulation, tensor-product DOF permutations, and GLL collocation detection.
@@ -25,16 +25,29 @@ The test suite currently contains **172 automated tests** (unit + GPU correctnes
 - **[test_euler_forms.py](../tests/correctness/test_euler_forms.py)**: Weak Euler `ds` fluxes, scalar diagonal, and $4 \times 4$ nodal block-diagonal verification.
 - **[test_step9_mpi_pmg_graphs.py](../tests/correctness/test_step9_mpi_pmg_graphs.py)**: `CufcPMultigrid` ($p$-multigrid V-cycles), `DistributedCufcMatShell` ghost-scatter overlap, and `CapturedOperatorGraph` CUDA Graph replay.
 
+### End-to-End PDE Problem Verification Suite (`tests/problems/`, `@pytest.mark.problem`)
+Eight canonical PDE suites (24 parametrized cases) verifying full UFL → GPU PETSc solve accuracy (MMS $L^2$/$H^1$/temporal rates, invariants, and spill checks):
+- **[test_mixed_bc_poisson.py](../tests/problems/test_mixed_bc_poisson.py)**: 2D/3D variable-coefficient Poisson–Helmholtz with simultaneous Dirichlet, Neumann, and Robin BCs.
+- **[test_linear_elasticity.py](../tests/problems/test_linear_elasticity.py)**: 3D linear elasticity on tets (`CufcBlockJacobiPC`) and $Q_2$ hexes (`CufcPMultigrid`).
+- **[test_neohookean.py](../tests/problems/test_neohookean.py)**: 3D finite-strain Neo-Hookean hyperelasticity full `CufcSNESProblem` + `CufcBlockJacobiPC` solve on tets and hexes.
+- **[test_stokes.py](../tests/problems/test_stokes.py)**: 2D Taylor–Hood ($P_2\text{–}P_1$ & $Q_2\text{–}Q_1$) incompressible Stokes via `CufcBlockMatShell` (`MatNest`) + `MINRES` + `PCFIELDSPLIT`.
+- **[test_supg_convection_diffusion.py](../tests/problems/test_supg_convection_diffusion.py)**: 2D advection-dominated SUPG convection–diffusion MMS, `MatMultTranspose`, and boundary-layer oscillation suppression.
+- **[test_sipg_dg_poisson.py](../tests/problems/test_sipg_dg_poisson.py)**: 2D SIPG Discontinuous Galerkin Poisson (`dx + dS + ds`) for $\text{DG}_1$/$\text{DG}_2$ on triangles and quads.
+- **[test_nonlinear_transient.py](../tests/problems/test_nonlinear_transient.py)**: 2D transient nonlinear viscous Burgers (`CufcTSProblem` `BDF2`/`CN`, `time_constant`, spatial/temporal convergence, energy dissipation).
+- **[test_compressible_euler_sod.py](../tests/problems/test_compressible_euler_sod.py)**: 2D compressible Euler Sod shock tube on triangles and quads (exact Riemann $L^1$ convergence, mass/energy conservation, positivity).
+
 ### Running Tests & Memory Safety Checks
 
 ```bash
-uv run pytest
+uv run pytest                  # Full suite (including tests/problems/)
+uv run pytest -m problem       # End-to-end PDE problem suite only
+uv run pytest -m "not problem" # Fast unit + operator tests only
 uv run ruff check src tests benchmarks examples
 uv run mypy src
 
 # Verify zero GPU memory errors (ignore UCX/MPI startup cuCtxSetFlags API probe)
 compute-sanitizer --tool memcheck --report-api-errors no --error-exitcode 1 \
-  uv run pytest -q tests/correctness/test_ts.py tests/unit/test_telemetry_and_autotune.py
+  uv run pytest -q tests/problems/
 ```
 
 ---

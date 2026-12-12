@@ -299,8 +299,13 @@ def test_3d_hex_sum_factorization_p1_to_p7(
 
     a = (ufl.inner(ufl.grad(u), ufl.grad(v)) + alpha * u * v) * dx_m
     opts = CompileOptions(cache_dir=tmp_path, use_cache=True)
-    op_act = compile_form(a, mode="action", scalar_type="float64", compile_options=opts)
-    op_diag = compile_form(a, mode="diagonal", scalar_type="float64", compile_options=opts)
+    sf_strat = ExecutionStrategy.BLOCK_3D_SUMFACT if degree == 1 else None
+    op_act = compile_form(
+        a, mode="action", scalar_type="float64", strategy=sf_strat, compile_options=opts
+    )
+    op_diag = compile_form(
+        a, mode="diagonal", scalar_type="float64", strategy=sf_strat, compile_options=opts
+    )
 
     assert op_act.sum_factorization is not None
     assert op_diag.sum_factorization is not None
