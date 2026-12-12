@@ -34,7 +34,7 @@ import numpy.typing as npt
 import ufl
 from petsc4py import PETSc  # type: ignore[import-untyped]
 
-from cufc import MeshGPU, compile_cuda_kernel
+from cufc import MeshGPU, compile_cuda_kernel, compile_form
 from cufc.jit.nvrtc_backend import from_device, to_device
 from cufc.petsc import CufcTSProblem
 from cufc.petsc.vec_interop import get_petsc_stream
@@ -623,28 +623,32 @@ def exact_sod_solution(
 
 def run_sod_simulation(
     *,
-    nx: int = 160,
-    ny: int = 32,
+    nx: int = 200,
+    ny: int = 40,
     cell_type: Literal["triangle", "quadrilateral"] = "triangle",
     t_end: float = 0.2,
-    cfl: float = 0.5,
-    c_visc: float = 0.5,
-    c_rv: float = 2.0,
+    cfl: float = 1.414,
+    c_visc: float = 0.1,
+    c_rv: float = 0.5,
+    q_deg: int = 2,
     viscosity_mode: Literal["rv", "low"] = "rv",
     bc_mode: Literal["weak", "strong"] = "weak",
     ts_type: Literal["bdf", "beuler", "cn", "rosw", "arkimex", "dirk"] = "bdf",
     bdf_order: int = 2,
     adapt_type: Literal["none", "basic"] = "none",
     ksp_type: Literal["bcgs", "gmres"] = "bcgs",
-    pc_type: Literal["bjacobi", "jacobi"] = "bjacobi",
+    pc_type: Literal["mass-jacobi", "bjacobi", "jacobi"] = "mass-jacobi",
+    snes_rtol: float = 1e-3,
+    linesearch: Literal["basic", "bt"] = "basic",
     use_ew: bool = True,
     ksp_rtol: float | None = None,
-    save_every: int = 5,
+    save_every: int = 10,
     out_dir: Path = Path("output/sod_bdf_rv"),
 ) -> None:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for old_vtu in out_dir.glob("sod_*.vtu"):
-        old_vtu.unlink()
+    if save_every > 0:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for old_vtu in out_dir.glob("sod_*.vtu"):
+            old_vtu.unlink()
 
     coords, cells = build_rectangle_mesh(nx, ny, lx=1.0, ly=0.2, cell_type=cell_type)
     n_nodes = coords.shape[0]
@@ -691,7 +695,7 @@ def run_sod_simulation(
         )
 
     F_flux = _euler_flux(U)
-    dx_q = ufl.dx(metadata={"quadrature_degree": 3})
+    dx_q = ufl.dx(metadata={"quadrature_degree": q_deg})
 
     # Initial condition at t = 0
     x_c = coords[:, 0]
@@ -715,7 +719,7 @@ def run_sod_simulation(
         Fn_far = 0.5 * (F_flux * n + F_b * n) + 0.5 * lam_bc_c * (U - U_b)
         is_wall = ufl.gt(abs(n[1]), 0.5)
         Fn_bc = ufl.as_vector([ufl.conditional(is_wall, Fn_wall[k], Fn_far[k]) for k in range(4)])
-        ds_q = ufl.ds(metadata={"quadrature_degree": 3})
+        ds_q = ufl.ds(metadata={"quadrature_degree": q_deg})
         ifunction_form = (
             ufl.inner(U_dot, W)
             - ufl.inner(F_flux, ufl.grad(W))
@@ -743,6 +747,14 @@ def run_sod_simulation(
     with MeshGPU(coords, cells, cells, block_size=4, bc_dofs=bc_dofs) as mesh:
         if ext_facets is not None:
             mesh.set_exterior_facets(ext_facets)
+
+        # Precompute consistent mass-matrix diagonal once when using shift*diag(M) PC
+        md_np: npt.NDArray[np.float64] | None = None
+        if pc_type == "mass-jacobi":
+            dU_t = ufl.TrialFunction(V_U)
+            op_md = compile_form(ufl.inner(dU_t, W) * dx_q, mode="diagonal", warn_on_spills=False)
+            md_np = op_md.apply_numpy(mesh)
+
         with CufcTSProblem(
             ifunction_form,
             U,
@@ -759,19 +771,47 @@ def run_sod_simulation(
             ts = prob.ts
             snes = prob.snes
             snes.setType(PETSc.SNES.Type.NEWTONLS)
-            snes.getLineSearch().setType("bt")
-            snes.setTolerances(rtol=1e-8, atol=1e-11, max_it=20)
+            snes.getLineSearch().setType(linesearch)
+            snes.setTolerances(rtol=snes_rtol, atol=1e-11, max_it=20)
             if eff_ew:
                 snes.setUseEW(True)
             ksp = prob.ksp
             ksp.setType(ksp_type)
-            eff_rtol = ksp_rtol if ksp_rtol is not None else (1e-4 if eff_ew else 1e-6)
+            eff_rtol = ksp_rtol if ksp_rtol is not None else (1e-3 if eff_ew else 1e-6)
             ksp.setTolerances(rtol=eff_rtol, atol=1e-12, max_it=120)
-            bj_pc = (
-                prob.attach_block_jacobi(ksp.getPC())
-                if pc_type == "bjacobi"
-                else (ksp.getPC().setType(PETSc.PC.Type.JACOBI), None)[1]
-            )
+
+            d_mass_vec: Any | None = None
+            bj_pc: Any | None = None
+            if pc_type == "mass-jacobi":
+                assert md_np is not None
+                d_mass_vec = prob.create_vec()
+                d_mass_vec.setArray(md_np)
+                cur_shift = [1.0]
+                orig_upd = prob._update_ijacobian
+
+                def _upd_with_shift(
+                    ts_o: Any,
+                    t_v: float,
+                    u_v: Any,
+                    ud_v: Any,
+                    shift: float,
+                    J: Any,
+                    P: Any,
+                ) -> None:
+                    cur_shift[0] = float(shift)
+                    orig_upd(ts_o, t_v, u_v, ud_v, shift, J, P)
+
+                def _diag_mass(d_v: Any) -> None:
+                    d_mass_vec.copy(d_v)
+                    d_v.scale(cur_shift[0])
+
+                prob._jac_diagonal = _diag_mass  # type: ignore[method-assign]
+                ts.setIJacobian(_upd_with_shift, prob.jac_mat, prob.jac_mat)
+                ksp.getPC().setType(PETSc.PC.Type.JACOBI)
+            elif pc_type == "bjacobi":
+                bj_pc = prob.attach_block_jacobi(ksp.getPC())
+            else:
+                ksp.getPC().setType(PETSc.PC.Type.JACOBI)
             if adapt_type != "none":
                 ts.setTolerances(rtol=1e-4, atol=1e-6)
 
@@ -896,9 +936,11 @@ def run_sod_simulation(
                 "prev_snes_its": 0,
                 "prev_ksp_its": 0,
                 "total_ksp_its": 0,
+                "vtu_io_s": 0.0,
             }
 
             def _save_snapshot(step_idx: int, t_val: float, vec: Any) -> None:
+                t_io0 = time.perf_counter()
                 fname = f"sod_{step_idx:04d}.vtu"
                 U_host = vec.getArray(readonly=True).reshape(n_nodes, 4).copy()
                 eps_h = from_device(d_eps, (n_cells,), np.float64, stream=stream)
@@ -906,6 +948,9 @@ def run_sod_simulation(
                 erv_h = from_device(d_eps_rv, (n_cells,), np.float64, stream=stream)
                 write_vtu(out_dir / fname, coords, cells, cell_type, U_host, eps_h, elow_h, erv_h)
                 pvd_entries.append((t_val, fname))
+                state_box["vtu_io_s"] = float(state_box["vtu_io_s"]) + (
+                    time.perf_counter() - t_io0
+                )
 
             def _pre_step(ts_obj: Any) -> None:
                 step_num = ts_obj.getStepNumber()
@@ -954,6 +999,8 @@ def run_sod_simulation(
                 state_box["total_ksp_its"] = int(ts_obj.getKSPIterations())
 
             def _monitor(ts_obj: Any, step_idx: int, t_val: float, vec: Any) -> None:
+                if save_every <= 0:
+                    return
                 if step_idx == 0:
                     _gpu_compute_viscosities(vec, use_rv=False)
                     _save_snapshot(0, 0.0, vec)
@@ -984,7 +1031,8 @@ def run_sod_simulation(
 
             ts.setPreStep(_pre_step)
             ts.setPostStep(_post_step)
-            ts.setMonitor(_monitor)
+            if save_every > 0:
+                ts.setMonitor(_monitor)
             ts.setTime(0.0)
             ts.setMaxTime(t_end)
             ts.setTimeStep(cfl * h_min / float(np.sqrt(GAMMA)))
@@ -998,14 +1046,18 @@ def run_sod_simulation(
                         f"PETSc TS failed at step {ts.getStepNumber()} "
                         f"(t={ts.getTime():.5f}, reason={reason})"
                     )
-                elapsed = time.perf_counter() - t_solve_start
+                total_wall = time.perf_counter() - t_solve_start
+                vtu_io_s = float(state_box["vtu_io_s"])
+                elapsed = max(total_wall - vtu_io_s, 1e-9)
                 t_curr = float(ts.getTime())
                 steps_taken = int(ts.getStepNumber())
                 total_newton_its = int(ts.getSNESIterations())
                 total_ksp_its = int(ts.getKSPIterations())
+                mdof_steps_s = (n_dofs * steps_taken) / (elapsed * 1e6)
 
-                pvd_path = out_dir / "sod.pvd"
-                write_pvd(pvd_path, pvd_entries)
+                if save_every > 0:
+                    pvd_path = out_dir / "sod.pvd"
+                    write_pvd(pvd_path, pvd_entries)
 
                 # Final quantitative check vs. exact 1D Sod Riemann solution along centerline y=0.1
                 U_final = u_vec.getArray(readonly=True).reshape(n_nodes, 4).copy()
@@ -1019,17 +1071,27 @@ def run_sod_simulation(
                 l1_u = float(np.trapezoid(np.abs(u_num - u_ex), x_line))
                 l1_p = float(np.trapezoid(np.abs(p_num - p_ex), x_line))
 
+                io_note = (
+                    f" | VTU I/O: {vtu_io_s:.2f}s ({len(pvd_entries)} files)"
+                    if save_every > 0
+                    else ""
+                )
                 print(
-                    f"\nDone in {elapsed:.2f}s ({steps_taken} steps, "
-                    f"{total_newton_its} Newton its, {total_ksp_its} {ksp_type.upper()} its)."
+                    f"\nDone in {elapsed:.3f}s ({steps_taken} steps, "
+                    f"{total_newton_its} Newton its, {total_ksp_its} {ksp_type.upper()} its | "
+                    f"{elapsed * 1e3 / max(steps_taken, 1):.2f} ms/step, "
+                    f"{mdof_steps_s:.2f} MDoF-steps/s{io_note})."
                 )
                 print(
                     f"Centerline L1 error vs. exact Sod Riemann solution at T={t_curr:.4f}: "
                     f"rho={l1_rho:.4e}, u={l1_u:.4e}, p={l1_p:.4e}"
                 )
-                print(f"ParaView time series written to: {pvd_path.resolve()}")
+                if save_every > 0:
+                    print(f"ParaView time series written to: {pvd_path.resolve()}")
             finally:
                 u_vec.destroy()
+                if d_mass_vec is not None:
+                    d_mass_vec.destroy()
                 for buf in (
                     d_cells,
                     d_hk,
@@ -1050,8 +1112,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="100% GPU 2D Sod shock-tube Euler solver (PETSc TS + RV via cufc)."
     )
-    parser.add_argument("--nx", type=int, default=160, help="Cells in x (default: 160)")
-    parser.add_argument("--ny", type=int, default=32, help="Cells in y (default: 32)")
+    parser.add_argument("--nx", type=int, default=200, help="Cells in x (default: 200)")
+    parser.add_argument("--ny", type=int, default=40, help="Cells in y (default: 40)")
     parser.add_argument(
         "--cell-type",
         choices=("triangle", "quadrilateral"),
@@ -1059,12 +1121,15 @@ def main() -> None:
         help="Element shape (default: triangle)",
     )
     parser.add_argument("--t-end", type=float, default=0.2, help="Final time T (default: 0.2)")
-    parser.add_argument("--cfl", type=float, default=0.5, help="CFL number (default: 0.5)")
+    parser.add_argument("--cfl", type=float, default=1.414, help="CFL number (default: 1.414)")
     parser.add_argument(
-        "--c-visc", type=float, default=0.5, help="First-order viscosity C_visc (default: 0.5)"
+        "--c-visc", type=float, default=0.1, help="First-order viscosity C_visc (default: 0.1)"
     )
     parser.add_argument(
-        "--c-rv", type=float, default=2.0, help="Residual viscosity C_RV (default: 2.0)"
+        "--c-rv", type=float, default=0.5, help="Residual viscosity C_RV (default: 0.5)"
+    )
+    parser.add_argument(
+        "--q-deg", type=int, default=2, help="Quadrature degree (default: 2, 3 qpts/tri)"
     )
     parser.add_argument(
         "--viscosity",
@@ -1099,9 +1164,21 @@ def main() -> None:
     )
     parser.add_argument(
         "--pc",
-        choices=("bjacobi", "jacobi"),
-        default="bjacobi",
-        help="Preconditioner: 4x4 GPU point-block Jacobi or scalar Jacobi (default: bjacobi)",
+        choices=("mass-jacobi", "bjacobi", "jacobi"),
+        default="mass-jacobi",
+        help="Preconditioner: shift*diag(M), 4x4 block Jacobi, or diag(J) (default: mass-jacobi)",
+    )
+    parser.add_argument(
+        "--snes-rtol",
+        type=float,
+        default=1e-3,
+        help="Outer Newton SNES relative tolerance (default: 1e-3)",
+    )
+    parser.add_argument(
+        "--linesearch",
+        choices=("basic", "bt"),
+        default="basic",
+        help="SNES line search: 'basic' (no backtracking, default) or 'bt'",
     )
     parser.add_argument(
         "--no-ew",
@@ -1115,7 +1192,10 @@ def main() -> None:
         help="Fixed inner KSP relative tolerance (disables Eisenstat-Walker when set)",
     )
     parser.add_argument(
-        "--save-every", type=int, default=5, help="Save .vtu every N steps (default: 5)"
+        "--save-every",
+        type=int,
+        default=10,
+        help="Save .vtu every N steps, or 0 to disable VTU export (default: 10)",
     )
     parser.add_argument(
         "--out", type=Path, default=Path("output/sod_bdf_rv"), help="Output directory"
@@ -1130,6 +1210,7 @@ def main() -> None:
         cfl=args.cfl,
         c_visc=args.c_visc,
         c_rv=args.c_rv,
+        q_deg=args.q_deg,
         viscosity_mode=args.viscosity,
         bc_mode=args.bc,
         ts_type=args.ts,
@@ -1137,6 +1218,8 @@ def main() -> None:
         adapt_type=args.adapt,
         ksp_type=args.ksp,
         pc_type=args.pc,
+        snes_rtol=args.snes_rtol,
+        linesearch=args.linesearch,
         use_ew=not args.no_ew,
         ksp_rtol=args.ksp_rtol,
         save_every=args.save_every,
