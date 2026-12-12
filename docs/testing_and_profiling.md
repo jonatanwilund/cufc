@@ -1,128 +1,96 @@
-# Extensive Testing, Built-In Profiling, and Auto-Tuning for `cufc`
+# Testing, Built-In Telemetry, and Empirical GPU Auto-Tuning
 
-For a GPU form compiler, **correctness across the full UFL/Basix space** and **predictable near-roofline performance across GPU architectures** are equally critical. This document outlines `cufc`'s multi-tier testing architecture, built-in runtime/compile-time profiling telemetry, and kernel auto-tuning engine.
+This document describes **`cufc`**'s automated verification suite, built-in compile-time and runtime profiling telemetry, CEED benchmark suite, and persistent multi-strategy GPU auto-tuner.
 
-*(For manual CLI debugging and external NVIDIA profiler commands—`ncu`, `nsys`, `compute-sanitizer`, `cuda-gdb`, and PETSc `-log_view`—see [profiling.md](./profiling.md).)*
+*(For manual CLI profiling with `ncu`, `nsys`, `compute-sanitizer`, and PETSc `-log_view`, see [profiling.md](./profiling.md).)*
 
 ---
 
-## 1. Multi-Tier Correctness Verification Suite
+## 1. Automated Test Suite (`tests/`)
 
-Every code-generation pass and optimization in `cufc` must be guarded by automated mathematical and memory-safety verification.
+The test suite currently contains **172 automated tests** (unit + GPU correctness + PETSc integration):
 
-### Tier 1: Compiler Unit Tests (CPU-Runnable, Fast CI)
-- **UFL Lowering & IR Tests**: Verify `ufl.action`, `ufl.derivative`, `ufl.adjoint`, `part="diagonal"`, `ufl.extract_blocks`, and `piecewise` vs. `varying` dependency tagging on synthetic forms.
-- **Register-Pressure / Scheduler Tests**: Verify that the IR scheduler estimates max live variables accurately and triggers rematerialization or shared-memory staging when a form exceeds a configured register budget.
-- **Codegen Golden/AST Tests**: Check that emitted CUDA C++ compiles cleanly via NVRTC with zero warnings and adheres to expected memory annotations (`__shared__`, `__constant__`, `__launch_bounds__`, padded shared dimensions).
+### Unit Tests (`tests/unit/`, CPU-runnable + JIT/auto-tuner GPU tests)
+- **[test_frontend.py](../tests/unit/test_frontend.py)**: UFL lowering (`action`, `adjoint`, `derivative`, `extract_blocks`), Basix tabulation, tensor-product DOF permutations, and GLL collocation detection.
+- **[test_ir_and_register_model.py](../tests/unit/test_ir_and_register_model.py)**: Scalar DAG construction, `COND` folding, register-pressure scheduler & rematerialization, unified strategy selection across simplices & quads/hexes (`Q1` direct/sub-warp vs. `Q2+`/`H1+` sum-factorization), and explicit `strategy_override` validation.
+- **[test_jit_smoke.py](../tests/unit/test_jit_smoke.py)**: NVRTC compilation, disk cubin caching, and `cuFuncGetAttribute` introspection smoke tests.
+- **[test_telemetry_and_autotune.py](../tests/unit/test_telemetry_and_autotune.py)**: `benchmark_operator()` / `ProfileReport` JSON export, multi-strategy `autotune_form()` racing `ONE_THREAD_PER_CELL` vs. `WARP_PER_CELL` vs. `BLOCK_3D_SUMFACT` on distorted (non-affine) `Q1` quads and 3D hexes, spill rejection, and disk cache hits.
 
-### Tier 2: Mathematical Equivalence Against Reference FFCx / DOLFINx
-Compare `cufc` GPU `MatShell` outputs against CPU-assembled DOLFINx/FFCx ground truth to machine tolerance (`rtol=1e-12, atol=1e-13` in FP64; `rtol=1e-5` in FP32):
-1. **Operator Action (`MatMult`)**: Draw random vectors `x`, assert $\|A_{\text{cufc}} x - A_{\text{ffcx}} x\|_\infty / \|A_{\text{ffcx}} x\|_\infty < \text{tol}$.
-2. **Exact Matrix Materialization (`MatComputeOperator`)**: On small meshes ($N_{\text{dof}} \le 500$), materialize `MatShell` column-by-column via PETSc's `MatComputeOperator()` and assert $\|A_{\text{materialized}} - A_{\text{ffcx}}\|_\infty < \text{tol}$ entry-by-entry! This catches subtle indexing, sign, or DOF-permutation bugs that random matvecs might mask.
-3. **Diagonal Verification (`MatGetDiagonal`)**: Assert $\|d_{\text{cufc}} - \text{diag}(A_{\text{ffcx}})\|_\infty < \text{tol}$.
-4. **Transpose & Adjoint Consistency**: Assert $\langle A x, y \rangle = \langle x, A^T y \rangle$ and compare `MatMultTranspose` against $A_{\text{ffcx}}^T$.
-5. **Nonlinear Jacobian Taylor Test**: Verify $J_{\text{cufc}}(u) \delta u$ via second-order Taylor remainder convergence:
-   $$\|F(u + h \delta u) - F(u) - h J(u)\delta u\| = \mathcal{O}(h^2) \quad \text{as } h \to 0.$$
-6. **Dirichlet BC Symmetry & Lifting**: Verify $A_{\text{bc}}$ is strictly symmetric on SPD forms ($\langle A_{\text{bc}} x, y \rangle = \langle x, A_{\text{bc}} y \rangle$) and that the PETSc CG solve matches the CPU reference solution.
+### GPU Correctness, Integration & Convergence Tests (`tests/correctness/`, `tests/convergence/`)
+- **[test_simplex_mvp.py](../tests/correctness/test_simplex_mvp.py)**: 2D/3D simplex operators (`triangle`, `tetrahedron`, $P_1\text{–}P_3$, FP64 & FP32), exact reference comparison, and MMS convergence.
+- **[test_sum_factorization.py](../tests/correctness/test_sum_factorization.py)**: 2D quad and 3D hex two-way sum factorization across $p = 1 \dots 7$ (GL & collocated GLL, standard & TP Basix elements), curved isoparametric $Q_2$ hexes, and $Q_3$ MMS convergence with PETSc CG.
+- **[test_petsc_matshell.py](../tests/correctness/test_petsc_matshell.py)**: `CufcMatShell` (`MatComputeOperator` entry-by-entry check, `multAdd`, `multTranspose`, `getDiagonal`, BC symmetry, GPU CG/GMRES solves).
+- **[test_nonlinear_mixed_dg.py](../tests/convergence/test_nonlinear_mixed_dg.py)**: Nonlinear `CufcSNESProblem` (Taylor remainder $\mathcal{O}(h^2)$ check + Newton solve), mixed-space `CufcBlockMatShell` (`MatNest` / `PCFIELDSPLIT`), exterior (`ds`) Neumann/Robin BCs, and interior (`dS`) SIPG Discontinuous Galerkin convergence.
+- **[test_ts.py](../tests/correctness/test_ts.py)**: `CufcTSProblem` across `bdf`, `cn`, `beuler`, `rosw`, `arkimex` (fully implicit and IMEX), temporal convergence order, coupled weak-BC Euler with `CufcBlockJacobiPC`, and `CufcTSProblem(..., autotune=True)` on multi-integral `Q1` forms with DG0 coefficients.
+- **[test_euler_forms.py](../tests/correctness/test_euler_forms.py)**: Weak Euler `ds` fluxes, scalar diagonal, and $4 \times 4$ nodal block-diagonal verification.
+- **[test_step9_mpi_pmg_graphs.py](../tests/correctness/test_step9_mpi_pmg_graphs.py)**: `CufcPMultigrid` ($p$-multigrid V-cycles), `DistributedCufcMatShell` ghost-scatter overlap, and `CapturedOperatorGraph` CUDA Graph replay.
 
-### Tier 3: Method of Manufactured Solutions (MMS) Convergence Tests
-Run full matrix-free GPU KSP/SNES solves on sequences of refined meshes ($h, h/2, h/4$) and assert theoretical convergence rates $\|u - u_h\|_{L^2} = \mathcal{O}(h^{p+1})$ and $\|u - u_h\|_{H^1} = \mathcal{O}(h^p)$ across:
-- Scalar elliptic (Poisson, Helmholtz, variable-coefficient diffusion)
-- Vector PDEs (Linear elasticity, Stokes / Taylor–Hood mixed elements)
-- Nonlinear PDEs (p-Laplacian, Neo-Hookean hyperelasticity, steady Navier–Stokes)
-- Discontinuous Galerkin (Interior Penalty Poisson with `dS` interior facet integrals)
-- Curved / high-order isoparametric meshes (e.g., spherical shell / deformed hexes with coordinate degree $p_g = 2, 3$)
+### Running Tests & Memory Safety Checks
 
-### Tier 4: Test Matrix Coverage
-Parametrize pytest suites systematically across:
+```bash
+uv run pytest
+uv run ruff check src tests benchmarks examples
+uv run mypy src
 
-| Axis | Test Values |
-| --- | --- |
-| **Cell types** | `interval`, `triangle`, `quadrilateral`, `tetrahedron`, `hexahedron` |
-| **Polynomial degree $p$** | $1, 2, 3, 4, 5, 6, 7$ (stressing register pressure & shared memory limits!) |
-| **Quadrature rules** | Default Gauss–Legendre, over-integrated ($q = p+3$), collocated GLL ($q = p+1$) |
-| **Function spaces** | Scalar CG, Vector CG, Tensor CG, DG, Mixed ($P_2\text{–}P_1$, $Q_2\text{–}Q_1$), $H(\text{div})$ RT, $H(\text{curl})$ Nédélec |
-| **Scalar precision** | `float64`, `float32` |
-| **Parallelism** | Single GPU, Multi-GPU MPI (2 and 4 ranks, testing ghost exchange & overlap) |
-| **Scatter mode** | `atomicAdd` vs. colored deterministic scatter (verify bit-exact vs. floating-point associative tolerance) |
-
-### Tier 5: Automated GPU Memory-Safety CI (`compute-sanitizer`)
-Run a representative subset of the test matrix (each cell type × low/high $p$ × facet integrals × mixed spaces) under:
-- `compute-sanitizer --tool memcheck --error-exitcode=1`
-- `compute-sanitizer --tool racecheck --error-exitcode=1`
-- `compute-sanitizer --tool initcheck --error-exitcode=1`
-- `compute-sanitizer --tool synccheck --error-exitcode=1`
-
-Any out-of-bounds read, shared-memory race, uninitialized read, or barrier divergence fails CI immediately.
+# Verify zero GPU memory errors (ignore UCX/MPI startup cuCtxSetFlags API probe)
+compute-sanitizer --tool memcheck --report-api-errors no --error-exitcode 1 \
+  uv run pytest -q tests/correctness/test_ts.py tests/unit/test_telemetry_and_autotune.py
+```
 
 ---
 
 ## 2. Built-In Compiler Telemetry & Profiling
 
-Instead of requiring users to run external profilers just to know if a generated kernel is healthy, **`cufc` should include built-in compile-time and runtime profiling** accessible through a simple Python API (e.g., `op.profile_report()`).
+### 2.1 Compile-Time Resource Introspection (`cufc.jit.introspection`)
+Immediately after NVRTC loads a kernel, `inspect_kernel()` queries the CUDA Driver API and attaches a `KernelStats` object to `op.compiled.stats`:
+- `num_regs` (`CU_FUNC_ATTRIBUTE_NUM_REGS`)
+- `local_size_bytes` (`CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES` — spill detector; warns when `> 0`)
+- `shared_size_bytes` (`CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES`)
+- `const_size_bytes` (`CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES`)
+- `max_active_blocks_per_sm` & `theoretical_occupancy` (`cuOccupancyMaxActiveBlocksPerMultiprocessor`)
 
-### 2.1 Compile-Time Resource Introspection (Zero Runtime Overhead)
-Immediately after NVRTC loads the compiled PTX/cubin into a `CUfunction`, `cufc` queries the CUDA Driver API (`cuda.bindings.driver`):
+### 2.2 Runtime Benchmarking & Roofline Report (`cufc.profiling.telemetry`)
+`benchmark_operator(op, mesh, ...)` measures GPU performance using deferred `cuda.core.Event` pairs (avoiding per-iteration host sync distortion) and returns a `ProfileReport`:
 
-| Driver API Call / Attribute | Metric Captured | Why `cufc` Tracks It |
-| --- | --- | --- |
-| `CU_FUNC_ATTRIBUTE_NUM_REGS` | Registers per thread | Detect register bloat; verify `__launch_bounds__` took effect. |
-| `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES` | Local memory per thread (bytes) | **Immediate spill alarm!** Any value $> 0$ triggers a warning or auto-recompilation with a lower-register schedule. |
-| `CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES` | Static shared memory per block | Verify shared-memory occupancy limit. |
-| `CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES` | Constant memory footprint | Ensure Basix tables fit in 64 KB constant cache. |
-| `cuOccupancyMaxActiveBlocksPerMultiprocessor` | Active blocks/SM & theoretical occupancy % | Verify GPU latency hiding (target ≥ 25–50% for register-heavy high-$p$, ≥ 50–75% for low-$p$). |
+```python
+from cufc import benchmark_operator
 
-### 2.2 Static Analytical Roofline Model (Computed from IR)
-Because `cufc` *generated* the kernel, it knows the exact per-cell:
-- **FLOP count** ($F_{\text{cell}}$): Counted directly from the scheduled GPU-IR (FMA = 2 FLOPs, div/sqrt weighted appropriately).
-- **Minimum global memory bytes** ($B_{\text{cell}}$): Exact bytes read from `x`, coordinates/Q-data, `dofmap`, and written to `y` (both optimistic infinite-L2-cache bound and pessimistic cold-cache bound).
-- **Arithmetic intensity**: $\text{AI} = F_{\text{cell}} / B_{\text{cell}}$ (FLOPs/byte).
+rep = benchmark_operator(op, mesh, warmup=3, repeats=20)
+print(rep.summary())
+json_str = rep.to_json()
+```
 
-Combined with device properties (`cuDeviceGetAttribute` for SM count, clock rate, memory bus width & clock → peak FP64/FP32 GFLOP/s and HBM GB/s), `cufc` computes a **theoretical roofline ceiling** for every compiled form!
-
-### 2.3 Built-In Runtime Timing & Throughput Telemetry
-When `cufc` profiling is enabled (`cufc.compile_form(..., profile=True)` or `with cufc.profiler():`):
-- Wraps kernel launches with lightweight **`cudaEventRecord`** pairs on the active stream (deferred host sync so KSP loops aren't stalled on every iteration!).
-- Computes and reports:
-  - Kernel execution time (min / median / p95 / max in μs)
-  - **DOF throughput**: **GDOFs/s** (Billions of DOFs/second — the standard matrix-free FEM benchmark metric from CEED Bake-Off Problems `BP1`–`BP6`!)
-  - **Achieved GFLOP/s** and **% of hardware peak**
-  - **Achieved effective bandwidth (GB/s)** and **% of HBM peak**
-  - **Roofline efficiency**: % of the analytical roofline ceiling ($\min(\text{Peak FLOP/s}, \text{AI} \times \text{Peak BW})$)
-  - **PETSc overhead breakdown**: Total `MatMult` wall time vs. pure GPU kernel time (immediately exposing Python callback overhead, MPI wait time, or unexpected H2D/D2H transfers!).
-- Automatically exports:
-  - Human-readable summary table (`op.summary()`)
-  - JSON telemetry for CI performance-regression tracking
-  - Optional NVTX range markers (`nvtxRangePushA` / `Pop`) for seamless inspection in Nsight Systems.
+Reports:
+- Timing stats: `min_us`, `median_us`, `p95_us`, `max_us`
+- Throughput: `gdofs_per_sec`, `achieved_gflops`, `achieved_bandwidth_gbs`, `bandwidth_efficiency_pct`, `arithmetic_intensity`
+- Supports `action`, `residual`, `diagonal`, and `block_diagonal` modes, multi-integral operators (`dx + ds + dS`), and pre-populated GPU `coeff_buffers` / `coeff_dofmaps` / `constants_buffer`.
+- Optional NVTX markers via `nvtx_range(...)` ([nvtx.py](../src/cufc/profiling/nvtx.py)).
 
 ---
 
-## 3. Built-In Benchmark Suite (CEED Bake-Off Problems)
+## 3. CEED Bake-Off Benchmarks (`benchmarks/ceed_bp.py`)
 
-Include standard **CEED Bake-Off Problems (BPs)** inside `cufc/benchmarks/` so every compiler optimization can be objectively measured against published deal.II and libCEED GPU numbers:
-- **BP1 / BP2**: Scalar / vector mass matrix action ($p = 1 \dots 8$) — tests pure memory bandwidth and collocated GLL efficiency.
-- **BP3 / BP4**: Scalar / vector Poisson diffusion operator ($p = 1 \dots 8$) — tests sum factorization, geometric factors, and register pressure.
-- **BP5 / BP6**: Collocated GLL diffusion ($q = p+1$) — tests identity-basis shortcut ($B = I$) and peak throughput.
-- **Simplex Benchmarks**: $P_1 \dots P_5$ Poisson & Elasticity on triangles and tetrahedra.
-- **Nonlinear Benchmark**: 3D Neo-Hookean hyperelasticity Jacobian action — tests high register pressure and $Q$-data precomputation vs. on-the-fly recomputation.
+[benchmarks/ceed_bp.py](../benchmarks/ceed_bp.py) implements standard CEED Bake-Off Problems (`BP1`–`BP6`: scalar/vector mass and diffusion across polynomial degrees on 3D hexes) reporting GDOFs/s, bandwidth efficiency, register usage, and spill counts:
+
+```bash
+uv run python benchmarks/ceed_bp.py
+```
 
 ---
 
-## 4. Built-In Kernel Auto-Tuner
+## 4. Multi-Strategy Empirical Auto-Tuner (`cufc.jit.autotune`)
 
-Because optimal CUDA launch parameters vary strongly across GPU architectures (e.g., Ampere vs. Hopper vs. consumer RTX), polynomial degrees, and PDE complexity, `cufc` should include a lightweight **compile-time auto-tuner**:
+`autotune_form()` empirically races eligible kernel strategies and launch parameters directly on the target GPU and caches the winner on disk:
 
-### Tunable Search Space
-1. **Execution strategy**:
-   - Tensor-product: 3D thread block `(q, q, q)` vs. 2D slice + $z$-register sweep `(q, q, K)`
-   - Simplex: 1-thread/cell vs. warp-per-cell vs. block-per-cell
-2. **Cells per thread block (`K`)**: e.g., `K ∈ {1, 2, 4, 8, 16}` (subject to shared-memory and thread-count constraints).
-3. **`__launch_bounds__(threads, min_blocks)`**: e.g., `min_blocks ∈ {1, 2, 4}` (trading registers/thread vs. SM occupancy).
-4. **Geometry handling**: On-the-fly Jacobian recomputation vs. precomputed geometric $Q$-data.
-5. **CSE / Unroll level**: Full CSE vs. register-capped rematerialization; `#pragma unroll` vs. `#pragma unroll 1` on outer loops.
+### Search Space (`_generate_candidate_configs`)
+- **Tensor-product cells (`quadrilateral`, `hexahedron`)**:
+  - Sum-factorization (`BLOCK_3D_SUMFACT` / `BLOCK_2D_ZSWEEP_SUMFACT`): sweeps `cells_per_block` across `32..256` threads/block, `min_blocks_per_sm ∈ {1, 2}`, plus a `64`-register-capped variant.
+  - When $\max(n_q, n_{\text{dof}}) \le 32$ (e.g., $Q_1$, $Q_2$, $H_1$): **also races** `ONE_THREAD_PER_CELL` (`128`, `256` threads/block) and sub-warp `WARP_PER_CELL` (`128`, `256` threads/block, plus a `128`-reg-capped variant to catch the 128-reg occupancy cliff).
+- **Simplices (`triangle`, `tetrahedron`)**:
+  - Races `ONE_THREAD_PER_CELL` (`64`, `128`, `256`) against sub-warp `WARP_PER_CELL` across matching sub-warp widths.
 
-### Auto-Tuning Execution Flow
-1. **Static Prune (Fast)**: Eliminate infeasible configs exceeding SM shared-memory or thread limits.
-2. **Compile & Filter**: NVRTC-compile candidate configs in parallel; immediately penalize or discard configs with `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES > 0` (unless all candidates spill, in which case keep the lowest-spill candidates).
-3. **Micro-Benchmark**: Run 2 warm-up + 10 timed CUDA-event launches on the actual mesh (or representative synthetic batch) and select the highest-GDOF/s variant.
-4. **Persistent Disk Cache**: Store the winning configuration and compiled cubin/PTX in `~/.cache/cufc/` keyed by `(form_ir_hash, cell_type, degree, scalar_type, gpu_sm_arch, cuda_version)` so subsequent runs incur **zero tuning overhead**.
+### Execution & Caching Flow
+1. Computes a SHA-256 cache key across all integral IR graphs, cell type, degree, quadrature, `scalar_type`, and GPU `sm_arch`.
+2. On a cache miss: compiles each candidate via NVRTC (reusing the cubin cache), skips configs exceeding per-block shared memory, benchmarks via `benchmark_operator()`, filters out spilling configs (`local_size_bytes > 0` across all sub-integrals when `reject_spills=True`), and picks the lowest `median_us` winner.
+3. Persists the winning `TuneConfig` atomically to `$CUFC_CACHE_DIR/autotune/sm_<arch>/<key>.json`.
+4. On a cache hit: reloads the cached cubin directly (`benchmark_on_cache_hit=False` in `CufcTSProblem(autotune=True)` for near-instant startup).

@@ -1,8 +1,25 @@
 # cufc — CUDA Form Compiler
 
-**cufc** is a Python form compiler that translates [UFL](https://github.com/FEniCS/ufl) variational forms into register-aware, GPU-optimized CUDA kernels for matrix-free, GPU-resident finite element solves with **PETSc `MatShell` (`VECCUDA`)**.
+**cufc** is a Python form compiler that translates [UFL](https://github.com/FEniCS/ufl) variational forms into register-aware, GPU-optimized CUDA kernels for matrix-free, GPU-resident finite element solves with **PETSc (`VECCUDA`)**.
 
-## Quickstart (`uv`)
+## Key Features
+
+- **Register-Aware UFL → CUDA Compilation**: Lowers UFL forms (linear `action`, `adjoint`, `residual`, `diagonal`, `block_diagonal`, exact `ufl.derivative` Jacobians, and multi-integral `dx` + `ds` + `dS` forms) into fused, self-contained CUDA C++ kernels with `0 B` register spills.
+- **Multi-Strategy Code Generation**:
+  - **Tensor-product cells (`quadrilateral`, `hexahedron`)**: Two-way sum factorization (`BLOCK_3D_SUMFACT`, `BLOCK_2D_ZSWEEP_SUMFACT` for $p=1\dots 7$ with bank-conflict padding and collocated GLL fast paths) **and** direct low-order kernels (`ONE_THREAD_PER_CELL`, sub-warp `WARP_PER_CELL`) automatically compared by an occupancy-, FLOP-, and barrier-aware cost model.
+  - **Simplices (`triangle`, `tetrahedron`)**: Coalesced SoA `ONE_THREAD_PER_CELL`, sub-warp cooperative `WARP_PER_CELL` (`__syncwarp()`), and `BLOCK_PER_CELL_SIMPLEX`.
+  - **Facet integrals (`ds`, `dS`)**: Weak boundary conditions, Lax–Friedrichs / slip-wall fluxes, and interior-penalty DG forms, including diagonal and $b \times b$ block-diagonal extraction.
+- **Empirical GPU Auto-Tuning & Disk Caching**: `autotune_form()` (and `CufcTSProblem(..., autotune=True)`) compiles and benchmarks eligible strategies and launch bounds on the target GPU, rejects spilling kernels, and caches the winning cubin + config on disk (`CUFC_CACHE_DIR`, default `~/.cache/cufc`).
+- **Full GPU-Resident PETSc Stack (`cufc.petsc`)**:
+  - `CufcMatShell` (linear `KSP` matvec, transpose, diagonal)
+  - `CufcSNESProblem` (nonlinear Newton–Krylov `SNES`)
+  - `CufcTSProblem` (implicit & IMEX time integration via PETSc `TS`: `bdf`, `cn`, `beuler`, `rosw`, `arkimex`, `dirk`)
+  - `CufcBlockJacobiPC` (coupled nodal $b \times b$ block-diagonal preconditioner)
+  - `CufcBlockMatShell` (mixed-space `MatNest` / `PCFIELDSPLIT`)
+  - `CufcPMultigrid` (matrix-free $p$-multigrid with GPU prolongation/restriction)
+  - `DistributedCufcMatShell` (multi-GPU MPI ghost-scatter overlap) & `CapturedOperatorGraph` (CUDA Graphs)
+
+## Installation (`uv`)
 
 Choose the CUDA extra matching your NVIDIA driver / CUDA major version (`cu12` or `cu13`):
 
@@ -14,26 +31,103 @@ uv sync --extra cu12
 uv sync --extra cu13
 ```
 
-To also link against a local CUDA-enabled PETSc installation (Step 5+):
+To link against a local CUDA-enabled PETSc installation:
 
 ```bash
-PETSC_DIR=/path/to/petsc PETSC_ARCH=arch-linux-c-opt uv pip install --no-build-isolation petsc4py
+PETSC_DIR=/path/to/petsc PETSC_ARCH=arch-linux-c-opt \
+  uv pip install --no-build-isolation --no-binary=petsc4py "petsc4py==<PETSC_VERSION>"
 ```
 
-Run tests and linters:
+On HPC clusters using environment modules (flat prefix PETSc without `PETSC_ARCH`), make sure the module's `libstdc++.so.6` precedes `/lib64` in `LD_LIBRARY_PATH`, and optionally set `CUFC_CACHE_DIR` to fast project/scratch storage so NVRTC cubins and auto-tune results persist across jobs.
+
+## Quickstart
+
+### 1. Matrix-Free Linear Operator & Auto-Tuning
+
+```python
+import basix.ufl
+import ufl
+from cufc import MeshGPU, autotune_form, compile_form
+from cufc.petsc import CufcMatShell
+
+domain = ufl.Mesh(basix.ufl.element("Lagrange", "quadrilateral", 1, shape=(2,)))
+V = ufl.FunctionSpace(domain, basix.ufl.element("Lagrange", "quadrilateral", 2))
+u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+a = (ufl.inner(ufl.grad(u), ufl.grad(v)) + u * v) * ufl.dx
+
+# Analytical cost-model compile (zero tuning overhead)
+op = compile_form(a, mode="action")
+
+# Or empirically race strategies/launch configs on your GPU (cached on disk)
+with MeshGPU(coords, coord_dofmap, test_dofmap, num_dofs=n_dofs) as mesh:
+    tuned = autotune_form(a, mesh, mode="action")
+    print(tuned.summary())
+
+    # Wrap directly as a GPU-resident PETSc MatShell (VECCUDA)
+    with CufcMatShell(a, mesh) as shell:
+        A = shell.mat  # Ready for PETSc KSP + PCJACOBI / Chebyshev / PCMG
+```
+
+### 2. GPU-Resident Implicit Time Stepping (`CufcTSProblem`)
+
+```python
+from cufc.petsc import CufcTSProblem
+
+# Define DAE residual F(t, u, u_dot; v) = 0 in UFL
+with CufcTSProblem(
+    ifunction_form,
+    u,
+    u_dot,
+    mesh,
+    ts_type="bdf",
+    bdf_order=2,
+    autotune=True,  # Empirically tunes & caches IFunction + IJacobian on target GPU
+) as prob:
+    prob.attach_block_jacobi(prob.ksp.getPC())  # Optional nodal b x b block-Jacobi PC
+    u_vec = prob.create_vec()
+    # ... set initial condition on u_vec ...
+    prob.ts.solve(u_vec)
+```
+
+## Examples & Benchmarks
+
+### 2D Compressible Euler Sod Shock Tube (100% GPU PETSc `TS=BDF2` + Residual Viscosity)
+
+Run [examples/sod_shock_tube_bdf_rv.py](examples/sod_shock_tube_bdf_rv.py) with weak Lax–Friedrichs / slip-wall BCs:
+
+```bash
+# Default 200x40 P1 triangle mesh (writes VTU snapshots unless --save-every 0)
+uv run python examples/sod_shock_tube_bdf_rv.py --save-every 0
+
+# Q1 quadrilateral mesh with empirical GPU auto-tuning (cached per SM architecture)
+uv run python examples/sod_shock_tube_bdf_rv.py \
+  --cell-type quadrilateral --nx 400 --ny 80 --autotune --save-every 0
+```
+
+### CEED Bake-Off Problems (`BP1`–`BP6`)
+
+```bash
+uv run python benchmarks/ceed_bp.py
+```
+
+## Development & Verification
 
 ```bash
 uv run pytest
-uv run ruff check src tests
+uv run ruff check src tests benchmarks examples
 uv run mypy src
+
+# Verify zero GPU memory errors (omit API error probes from UCX/MPI startup)
+compute-sanitizer --tool memcheck --report-api-errors no --error-exitcode 1 \
+  uv run pytest -q tests/correctness/test_ts.py
 ```
 
 ## Documentation
 
-- [Architecture & Roadmap](docs/architecture.md)
+- [Architecture & Package Layout](docs/architecture.md)
 - [FFCx vs. cufc](docs/ffcx.md)
 - [UFL Symbolic Pipeline](docs/ufl.md)
 - [CUDA Matrix-Free Strategies](docs/cuda.md)
-- [PETSc MatShell Integration](docs/petsc_matshell.md)
+- [PETSc MatShell, SNES & TS Integration](docs/petsc_matshell.md)
 - [Testing, Telemetry & Auto-Tuning](docs/testing_and_profiling.md)
 - [CUDA & PETSc CLI Profiling Guide](docs/profiling.md)
