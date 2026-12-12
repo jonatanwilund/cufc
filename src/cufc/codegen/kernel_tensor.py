@@ -293,11 +293,12 @@ def _diag_table_for_axis(test_ax: int | None, trial_ax: int | None, axis: int) -
 
 
 def _choose_cells_per_block(tpc: int, cell_smem_bytes: int, max_smem: int = 24576) -> int:
-    # Target ~64-192 threads/block while staying <= max_smem to allow >=2 blocks/SM.
+    # Target ~128 threads/block (up to 32 cells/block, respecting CUDA blockDim.z <= 64)
+    # while staying <= max_smem to allow >=2 blocks/SM.
     max_by_threads = max(1, 256 // max(1, tpc))
-    max_by_smem = max(1, max_smem // max(1, cell_smem_bytes)) if cell_smem_bytes > 0 else 16
-    target = max(1, min(8, 128 // max(1, tpc)))
-    cpb = min(target, max_by_threads, max_by_smem)
+    max_by_smem = max(1, max_smem // max(1, cell_smem_bytes)) if cell_smem_bytes > 0 else 32
+    target = max(1, min(32, 128 // max(1, tpc)))
+    cpb = min(target, max_by_threads, max_by_smem, 64)
     return max(1, cpb)
 
 

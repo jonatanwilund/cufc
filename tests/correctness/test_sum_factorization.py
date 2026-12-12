@@ -11,7 +11,7 @@ import numpy.typing as npt
 import pytest
 import ufl
 
-from cufc import CompileOptions, MeshGPU, compile_form
+from cufc import CompileOptions, ExecutionStrategy, MeshGPU, compile_form
 from cufc.frontend import build_quadrature_rule, tabulate_element
 from tests.correctness.test_simplex_mvp import _unit_square_quads
 
@@ -190,8 +190,20 @@ def test_2d_quad_sum_factorization_p1_to_p7(
 
     a = (kappa * ufl.inner(ufl.grad(u), ufl.grad(v)) + alpha * u * v) * dx_m
     opts = CompileOptions(cache_dir=tmp_path, use_cache=True)
-    op_act = compile_form(a, mode="action", scalar_type="float64", compile_options=opts)
-    op_diag = compile_form(a, mode="diagonal", scalar_type="float64", compile_options=opts)
+    op_act = compile_form(
+        a,
+        mode="action",
+        scalar_type="float64",
+        strategy=ExecutionStrategy.BLOCK_3D_SUMFACT,
+        compile_options=opts,
+    )
+    op_diag = compile_form(
+        a,
+        mode="diagonal",
+        scalar_type="float64",
+        strategy=ExecutionStrategy.BLOCK_3D_SUMFACT,
+        compile_options=opts,
+    )
 
     assert op_act.sum_factorization is not None
     assert op_diag.sum_factorization is not None

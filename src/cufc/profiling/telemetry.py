@@ -76,7 +76,10 @@ def benchmark_operator(
     warmup: int = 3,
     repeats: int = 20,
     coeff_arrays: dict[int, npt.NDArray[Any]] | None = None,
+    coeff_buffers: dict[int, Any] | None = None,
+    coeff_dofmaps: dict[int, Any] | None = None,
     constants: npt.NDArray[Any] | list[float] | None = None,
+    constants_buffer: Any | None = None,
     zero_output: bool = True,
 ) -> ProfileReport:
     """Measure GPU kernel runtime, GDOFs/s, GFLOP/s, and bandwidth using CUDA events.
@@ -96,36 +99,48 @@ def benchmark_operator(
     events: list[tuple[Any, Any]] = []
     try:
         d_x = None
-        if op.ir.mode != "diagonal":
+        if op.ir.mode == "action":
             x_host = np.ones(mesh.total_dofs, dtype=op.dtype)
             d_x = to_device(x_host, device=dev, stream=stream)
             owned.append(d_x)
 
-        d_y = dev.allocate(mesh.total_dofs * op.dtype.itemsize, stream=stream)
+        y_len = (
+            mesh.total_dofs * op.ir.test_table.block_size
+            if op.ir.mode == "block_diagonal"
+            else mesh.total_dofs
+        )
+        d_y = dev.allocate(y_len * op.dtype.itemsize, stream=stream)
         owned.append(d_y)
 
-        c_bufs: dict[int, Any] = {}
+        c_bufs: dict[int, Any] = dict(coeff_buffers) if coeff_buffers else {}
         if coeff_arrays:
             for idx, arr in coeff_arrays.items():
-                cb = to_device(np.asarray(arr, dtype=op.dtype), device=dev, stream=stream)
-                c_bufs[idx] = cb
-                owned.append(cb)
-        else:
-            # Auto-fill any non-action coefficients with ones for quick benchmarking
-            for ce in op.ir.coeff_evals:
-                if not ce.is_action_coeff:
+                if idx not in c_bufs:
+                    cb = to_device(np.asarray(arr, dtype=op.dtype), device=dev, stream=stream)
+                    c_bufs[idx] = cb
+                    owned.append(cb)
+
+        # Auto-fill any remaining non-action coefficients across all integrals with ones
+        for sub in (op, *op.extra_operators):
+            for ce in sub.ir.coeff_evals:
+                if not ce.is_action_coeff and ce.coeff_index not in c_bufs:
+                    n_vals = max(mesh.total_dofs, mesh.num_cells * ce.num_components)
                     cb = to_device(
-                        np.ones(mesh.total_dofs, dtype=op.dtype), device=dev, stream=stream
+                        np.ones(n_vals, dtype=op.dtype), device=dev, stream=stream
                     )
                     c_bufs[ce.coeff_index] = cb
                     owned.append(cb)
 
-        const_buf = None
-        if op.ir.num_constants > 0:
+        const_buf = constants_buffer
+        n_consts = max(
+            len(op.form_spec.constants),
+            max((sub.ir.num_constants for sub in (op, *op.extra_operators)), default=0),
+        )
+        if const_buf is None and n_consts > 0:
             c_arr = (
                 np.asarray(constants, dtype=op.dtype)
                 if constants is not None
-                else np.ones(op.ir.num_constants, dtype=op.dtype)
+                else np.ones(n_consts, dtype=op.dtype)
             )
             const_buf = to_device(c_arr, device=dev, stream=stream)
             owned.append(const_buf)
@@ -138,6 +153,7 @@ def benchmark_operator(
                 d_y,
                 stream=stream,
                 coeff_buffers=c_bufs,
+                coeff_dofmaps=coeff_dofmaps,
                 constants_buffer=const_buf,
                 zero_output=zero_output,
             )
@@ -153,6 +169,7 @@ def benchmark_operator(
                     d_y,
                     stream=stream,
                     coeff_buffers=c_bufs,
+                    coeff_dofmaps=coeff_dofmaps,
                     constants_buffer=const_buf,
                     zero_output=zero_output,
                 )

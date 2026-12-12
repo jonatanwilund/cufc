@@ -123,18 +123,16 @@ def emit_geometry_computation(
                 rhs = " + ".join(terms) if terms else format_literal(0.0, scalar_type)
                 lines.append(f"{indent}const {ctype} J_{r}_{c} = {rhs};")
     else:
+        nq = ir.quadrature.num_points
         for r in range(gdim):
             for c in range(tdim):
                 lines.append(f"{indent}{ctype} J_{r}_{c} = {format_literal(0.0, scalar_type)};")
-                lines.append(f"{indent}#pragma unroll")
-                lines.append(f"{indent}for (int a = 0; a < {n_coord}; ++a) {{")
-                nq = ir.quadrature.num_points
-                lines.append(
-                    f"{indent}    J_{r}_{c} = fma("
-                    f"c_coord_dphi[({c} * {nq} + ({q_expr})) * {n_coord} + a], "
-                    f"{coord_load_expr.format(a='a', r=r, gdim=gdim)}, J_{r}_{c});"
-                )
-                lines.append(f"{indent}}}")
+                for a in range(n_coord):
+                    lines.append(
+                        f"{indent}J_{r}_{c} = fma("
+                        f"c_coord_dphi[({c} * {nq} + ({q_expr})) * {n_coord} + {a}], "
+                        f"{coord_load_expr.format(a=a, r=r, gdim=gdim)}, J_{r}_{c});"
+                    )
 
     if not (geom.needs_jacobian_inv or geom.needs_jacobian_det):
         return lines

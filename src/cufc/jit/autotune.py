@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -12,12 +13,12 @@ import numpy.typing as npt
 import ufl
 
 from cufc.codegen.cuda_emitter import ScalarTypeName
-from cufc.frontend.ufl_analysis import FormMode, analyze_form
+from cufc.frontend.ufl_analysis import FormMode, FormSpec, analyze_form
 from cufc.ir.gpu_ir import KernelIR, lower_integral_to_ir
 from cufc.ir.sum_factorization import plan_sum_factorization
 from cufc.jit.introspection import DeviceInfo, get_device_info
 from cufc.jit.nvrtc_backend import CompileOptions, _write_bytes_atomic, default_cache_dir
-from cufc.optimize.strategy import ExecutionStrategy, select_launch_plan
+from cufc.optimize.strategy import ExecutionStrategy, _next_pow2_subwarp, select_launch_plan
 from cufc.profiling.telemetry import ProfileReport, benchmark_operator
 from cufc.runtime.mesh_gpu import MeshGPU
 from cufc.runtime.operator import MatrixFreeOperator, compile_form
@@ -56,15 +57,16 @@ class TuneResult:
     cache_key: str
 
     def summary(self) -> str:
-        """Format a compact leaderboard of all benchmarked auto-tuner trials."""
+        """Format a compact leaderboard of all benchmarked auto-tune trials."""
+        rep = self.best_report
         lines = [
             f"Auto-tune '{self.best_operator.ir.name}' "
-            f"(sm_{self.best_report.arch}, {self.best_report.scalar_type}, "
+            f"(sm_{rep.arch}, {rep.scalar_type}, "
             f"cached={self.from_cache}):",
-            f"  Winner: {self.best_config} -> {self.best_report.gdofs_per_sec:.3f} GDOFs/s "
-            f"({self.best_report.median_us:.1f} us, "
-            f"regs={self.best_report.kernel_stats.num_regs}, "
-            f"local={self.best_report.kernel_stats.local_size_bytes}B)",
+            f"  Winner: {self.best_config} -> {rep.gdofs_per_sec:.3f} GDOFs/s "
+            f"({rep.median_us:.1f} us, "
+            f"regs={rep.kernel_stats.num_regs}, "
+            f"local={rep.kernel_stats.local_size_bytes}B)",
         ]
         for t in self.trials:
             if t.report is None:
@@ -72,8 +74,10 @@ class TuneResult:
             else:
                 ks = t.report.kernel_stats
                 spill = " SPILL" if ks.has_register_spills else ""
+                strat = t.config.strategy or "auto"
+                sw = f" sw={t.config.subwarp_size}" if t.config.subwarp_size else ""
                 lines.append(
-                    f"    [ok]   K={t.report.cells_per_block:<3d} "
+                    f"    [ok]   {strat:<22s} K={t.report.cells_per_block:<3d}{sw} "
                     f"minB={t.config.min_blocks_per_sm} "
                     f"cap={str(t.config.max_register_count):<4s} | "
                     f"regs={ks.num_regs:<3d} local={ks.local_size_bytes:<4d}B{spill} "
@@ -84,27 +88,48 @@ class TuneResult:
 
 
 def _compute_tune_key(
-    ir: KernelIR,
+    irs: list[KernelIR],
     scalar_type: ScalarTypeName,
     arch: str,
 ) -> str:
-    graph_sig = [
-        (int(n.op), n.args, n.value, repr(n.meta)) for n in ir.qpoint_graph.nodes
+    integral_sigs = [
+        {
+            "name": ir.name,
+            "integral_type": ir.integral_type,
+            "mode": ir.mode,
+            "cell_type": ir.cell_type.name,
+            "degree": ir.test_table.degree,
+            "block_size": ir.test_table.block_size,
+            "q_deg": ir.quadrature.degree,
+            "q_rule": ir.quadrature.rule_name,
+            "graph": [(int(n.op), n.args, n.value, repr(n.meta)) for n in ir.qpoint_graph.nodes],
+            "roots": ir.output_roots,
+        }
+        for ir in irs
     ]
     payload = {
-        "name": ir.name,
-        "mode": ir.mode,
-        "cell_type": ir.cell_type.name,
-        "degree": ir.test_table.degree,
-        "block_size": ir.test_table.block_size,
-        "q_deg": ir.quadrature.degree,
-        "q_rule": ir.quadrature.rule_name,
+        "v": 2,
         "scalar_type": scalar_type,
         "arch": arch,
-        "graph": graph_sig,
-        "roots": ir.output_roots,
+        "integrals": integral_sigs,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _resolve_coeff_map(
+    spec: FormSpec,
+    mapping: Mapping[Any, Any] | None,
+) -> dict[int, Any] | None:
+    if not mapping:
+        return None
+    coeff_to_idx = {c: i for i, c in enumerate(spec.coefficients)}
+    resolved: dict[int, Any] = {}
+    for key, val in mapping.items():
+        if isinstance(key, int):
+            resolved[key] = val
+        elif key in coeff_to_idx:
+            resolved[coeff_to_idx[key]] = val
+    return resolved
 
 
 def _generate_candidate_configs(
@@ -112,24 +137,40 @@ def _generate_candidate_configs(
     dev_info: DeviceInfo,
     scalar_type: ScalarTypeName,
 ) -> list[TuneConfig]:
-    """Build a pruned, architecture-aware search space for ``ir``."""
+    """Build a pruned, architecture-aware multi-strategy search space for ``ir``."""
     scalar_bits = 32 if scalar_type == "float32" else 64
     plan = select_launch_plan(ir, scalar_bits=scalar_bits, device_info=dev_info)
     sf = plan_sum_factorization(ir)
 
     candidates: list[TuneConfig] = []
+    n_q = ir.quadrature.num_points
+    n_dofs = ir.test_table.scalar_num_dofs
+
     if sf is not None:
+        # 1. Sum-factorization candidates (BLOCK_3D_SUMFACT or BLOCK_2D_ZSWEEP_SUMFACT)
+        sf_strat = (
+            ExecutionStrategy.BLOCK_2D_ZSWEEP_SUMFACT.value
+            if (sf.dim == 3 and sf.m1d > 3)
+            else ExecutionStrategy.BLOCK_3D_SUMFACT.value
+        )
         tpc = sf.threads_per_cell
-        # Prune K values that exceed 256 threads/block
-        k_choices = [k for k in (1, 2, 4, 8) if k * tpc <= 256]
-        if not k_choices:
-            k_choices = [1]
+        k_all = [k for k in (1, 2, 4, 8, 16, 32) if k * tpc <= 256 and k <= 64]
+        if not k_all:
+            k_all = [1]
+        # Keep up to 4 well-spaced K values covering 32..256 threads/block
+        k_choices = [k for k in k_all if k * tpc >= 32] or k_all[-2:]
+        if len(k_choices) > 4:
+            k_choices = k_choices[-4:]
         for k in k_choices:
             for min_b in (1, 2):
                 candidates.append(
-                    TuneConfig(cells_per_block=k, min_blocks_per_sm=min_b, max_regs_32bit=64)
+                    TuneConfig(
+                        cells_per_block=k,
+                        min_blocks_per_sm=min_b,
+                        max_regs_32bit=64,
+                        strategy=sf_strat,
+                    )
                 )
-        # Also test one explicit register-capped variant for the middle K
         mid_k = k_choices[len(k_choices) // 2]
         candidates.append(
             TuneConfig(
@@ -137,8 +178,44 @@ def _generate_candidate_configs(
                 min_blocks_per_sm=2,
                 max_regs_32bit=64,
                 max_register_count=64,
+                strategy=sf_strat,
             )
         )
+
+        # 2. On low-order tensor-product cells (max(n_q, n_dofs) <= 32), also race
+        # direct 1-thread/cell and sub-warp cooperative strategies empirically!
+        if max(n_q, n_dofs) <= 32:
+            for block_sz in (128, 256):
+                candidates.append(
+                    TuneConfig(
+                        cells_per_block=block_sz,
+                        min_blocks_per_sm=2,
+                        strategy=ExecutionStrategy.ONE_THREAD_PER_CELL.value,
+                    )
+                )
+            sw = _next_pow2_subwarp(max(n_q, n_dofs))
+            for total_t in (128, 256):
+                k_sw = max(1, total_t // sw)
+                if k_sw * sw <= 256:
+                    candidates.append(
+                        TuneConfig(
+                            cells_per_block=k_sw,
+                            min_blocks_per_sm=2,
+                            strategy=ExecutionStrategy.WARP_PER_CELL.value,
+                            subwarp_size=sw,
+                        )
+                    )
+            # Also try a 128-reg capped sub-warp variant to catch the 128->136 reg occupancy cliff
+            k_128 = max(1, 128 // sw)
+            candidates.append(
+                TuneConfig(
+                    cells_per_block=k_128,
+                    min_blocks_per_sm=2,
+                    max_register_count=128,
+                    strategy=ExecutionStrategy.WARP_PER_CELL.value,
+                    subwarp_size=sw,
+                )
+            )
     elif plan.strategy in (
         ExecutionStrategy.ONE_THREAD_PER_CELL,
         ExecutionStrategy.WARP_PER_CELL,
@@ -152,14 +229,8 @@ def _generate_candidate_configs(
                     strategy=ExecutionStrategy.ONE_THREAD_PER_CELL.value,
                 )
             )
-        n_q = ir.quadrature.num_points
-        n_dofs = ir.test_table.scalar_num_dofs
         sw_default = plan.block_dim[0] if plan.strategy == ExecutionStrategy.WARP_PER_CELL else 8
-        sw_sizes = {sw_default}
-        for s in (4, 8, 16, 32):
-            if s >= max(n_q, n_dofs):
-                sw_sizes.add(s)
-                break
+        sw_sizes = {sw_default, _next_pow2_subwarp(max(n_q, n_dofs))}
         for sw in sorted(sw_sizes):
             for k in (max(1, 64 // sw), max(1, 128 // sw)):
                 if k * sw <= 256:
@@ -173,7 +244,13 @@ def _generate_candidate_configs(
                     )
     else:
         for min_b in (1, 2):
-            candidates.append(TuneConfig(cells_per_block=1, min_blocks_per_sm=min_b))
+            candidates.append(
+                TuneConfig(
+                    cells_per_block=1,
+                    min_blocks_per_sm=min_b,
+                    strategy=plan.strategy.value,
+                )
+            )
 
     # Deduplicate preserving order
     return list(dict.fromkeys(candidates))
@@ -191,24 +268,42 @@ def autotune_form(
     repeats: int = 10,
     reject_spills: bool = True,
     use_cache: bool = True,
+    benchmark_on_cache_hit: bool = True,
     cache_dir: Path | None = None,
-    coeff_arrays: dict[int, npt.NDArray[Any]] | None = None,
+    coeff_arrays: Mapping[Any, npt.NDArray[Any]] | None = None,
+    coeff_buffers: Mapping[Any, Any] | None = None,
+    coeff_dofmaps: Mapping[Any, Any] | None = None,
     constants: npt.NDArray[Any] | list[float] | None = None,
+    constants_buffer: Any | None = None,
     kernel_name: str | None = None,
 ) -> TuneResult:
     """Auto-tune CUDA launch & register parameters for ``form`` on ``mesh``.
 
-    Evaluates candidate ``TuneConfig`` variants, prioritizes zero-spill kernels
-    (``local_size_bytes == 0``), selects the highest-throughput (lowest median GPU time)
-    configuration, and persists the winner in ``~/.cache/cufc/autotune/``.
+    Evaluates candidate ``TuneConfig`` variants across eligible execution strategies,
+    prioritizes zero-spill kernels (``local_size_bytes == 0``), selects the
+    highest-throughput (lowest median GPU time) configuration, and persists the winner
+    in ``<cache_dir>/autotune/``.
     """
     stype: ScalarTypeName = scalar_type if scalar_type is not None else mesh.scalar_type
     scalar_bits = 32 if stype == "float32" else 64
     dev_info = get_device_info(mesh.device_id)
 
     spec = analyze_form(form, mode=mode, action_coefficient=action_coefficient)
-    ir = lower_integral_to_ir(spec, name=kernel_name, scalar_bytes=scalar_bits // 8)
-    tune_key = _compute_tune_key(ir, stype, dev_info.arch)
+    irs = [
+        lower_integral_to_ir(
+            spec,
+            integral_index=idx,
+            name=kernel_name if idx == 0 else None,
+            scalar_bytes=scalar_bits // 8,
+        )
+        for idx in range(len(spec.integrals))
+    ]
+    ir = irs[0]
+    tune_key = _compute_tune_key(irs, stype, dev_info.arch)
+
+    resolved_arrays = _resolve_coeff_map(spec, coeff_arrays)
+    resolved_bufs = _resolve_coeff_map(spec, coeff_buffers)
+    resolved_dms = _resolve_coeff_map(spec, coeff_dofmaps)
 
     root = cache_dir if cache_dir is not None else default_cache_dir()
     tune_file = root / "autotune" / f"sm_{dev_info.arch}" / f"{tune_key[:16]}.json"
@@ -238,14 +333,42 @@ def autotune_form(
             warn_on_spills=False,
             kernel_name=kernel_name,
         )
-        report = benchmark_operator(
-            best_op,
-            mesh,
-            warmup=warmup,
-            repeats=repeats,
-            coeff_arrays=coeff_arrays,
-            constants=constants,
-        )
+        if benchmark_on_cache_hit:
+            report = benchmark_operator(
+                best_op,
+                mesh,
+                warmup=warmup,
+                repeats=repeats,
+                coeff_arrays=resolved_arrays,
+                coeff_buffers=resolved_bufs,
+                coeff_dofmaps=resolved_dms,
+                constants=constants,
+                constants_buffer=constants_buffer,
+            )
+        else:
+            saved_us = float(saved.get("median_us", 0.0))
+            saved_gdofs = float(saved.get("gdofs_per_sec", 0.0))
+            report = ProfileReport(
+                kernel_name=best_op.ir.name,
+                arch=dev_info.arch,
+                scalar_type=stype,
+                num_cells=mesh.num_cells,
+                total_dofs=mesh.total_dofs,
+                repeats=0,
+                block_dim=best_op.block_dim,
+                cells_per_block=best_op.cells_per_block,
+                min_us=saved_us,
+                median_us=saved_us,
+                p95_us=saved_us,
+                max_us=saved_us,
+                gdofs_per_sec=saved_gdofs,
+                achieved_gflops=0.0,
+                achieved_bandwidth_gbs=0.0,
+                peak_bandwidth_gbs=dev_info.peak_memory_bandwidth_gbs,
+                bandwidth_efficiency_pct=0.0,
+                arithmetic_intensity=0.0,
+                kernel_stats=best_op.compiled.stats,
+            )
         return TuneResult(
             best_operator=best_op,
             best_config=best_cfg,
@@ -286,7 +409,10 @@ def autotune_form(
                 warn_on_spills=False,
                 kernel_name=kernel_name,
             )
-            if op.compiled.stats.shared_size_bytes > dev_info.max_shared_memory_per_block:
+            if any(
+                sub.compiled.stats.shared_size_bytes > dev_info.max_shared_memory_per_block
+                for sub in (op, *op.extra_operators)
+            ):
                 trials.append(TuneTrial(cfg, None, "exceeds shared memory per block"))
                 continue
             rep = benchmark_operator(
@@ -294,8 +420,11 @@ def autotune_form(
                 mesh,
                 warmup=warmup,
                 repeats=repeats,
-                coeff_arrays=coeff_arrays,
+                coeff_arrays=resolved_arrays,
+                coeff_buffers=resolved_bufs,
+                coeff_dofmaps=resolved_dms,
                 constants=constants,
+                constants_buffer=constants_buffer,
             )
         except Exception as exc:
             trials.append(TuneTrial(cfg, None, str(exc)))
@@ -311,7 +440,14 @@ def autotune_form(
     # Prefer zero-spill candidates if any exist and reject_spills=True
     pool = valid_runs
     if reject_spills:
-        spill_free = [r for r in valid_runs if not r[2].kernel_stats.has_register_spills]
+        spill_free = [
+            r
+            for r in valid_runs
+            if all(
+                not sub.compiled.stats.has_register_spills
+                for sub in (r[1], *r[1].extra_operators)
+            )
+        ]
         if spill_free:
             pool = spill_free
 

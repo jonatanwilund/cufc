@@ -243,6 +243,8 @@ def test_register_scheduler_rematerializes_under_tight_budget() -> None:
         ("tetrahedron", 3, 1, ExecutionStrategy.WARP_PER_CELL, DofmapLayout.AOS),
         ("tetrahedron", 3, 3, ExecutionStrategy.WARP_PER_CELL, DofmapLayout.AOS),
         ("tetrahedron", 4, 1, ExecutionStrategy.BLOCK_PER_CELL_SIMPLEX, DofmapLayout.AOS),
+        ("quadrilateral", 1, 1, ExecutionStrategy.ONE_THREAD_PER_CELL, DofmapLayout.SOA),
+        ("quadrilateral", 2, 1, ExecutionStrategy.BLOCK_3D_SUMFACT, DofmapLayout.AOS),
         ("quadrilateral", 3, 1, ExecutionStrategy.BLOCK_3D_SUMFACT, DofmapLayout.AOS),
         ("hexahedron", 1, 1, ExecutionStrategy.BLOCK_3D_SUMFACT, DofmapLayout.AOS),
         ("hexahedron", 4, 1, ExecutionStrategy.BLOCK_2D_ZSWEEP_SUMFACT, DofmapLayout.AOS),
@@ -298,3 +300,39 @@ def test_launch_plan_detects_collocated_gll() -> None:
     plan = select_launch_plan(ir, scalar_bits=64)
     assert plan.strategy == ExecutionStrategy.BLOCK_2D_ZSWEEP_SUMFACT
     assert plan.use_collocated_gll
+
+
+def test_launch_strategy_q1_vector_system_and_overrides() -> None:
+    domain = _domain("quadrilateral")
+    V = ufl.FunctionSpace(domain, basix.ufl.element("Lagrange", "quadrilateral", 1, shape=(4,)))
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    w1, w2, w3 = ufl.Coefficient(V), ufl.Coefficient(V), ufl.Coefficient(V)
+    a = (
+        ufl.inner(ufl.grad(u), ufl.grad(v))
+        + (ufl.inner(w1, w2) + ufl.inner(w2, w3)) * ufl.inner(u, v)
+    ) * ufl.dx(metadata={"quadrature_degree": 2})
+
+    ir = lower_integral_to_ir(analyze_form(a, mode="action"))
+    # Multi-coefficient Q1 vector system avoids sum-fact __syncthreads() overhead via sub-warp
+    plan_auto = select_launch_plan(ir, scalar_bits=64)
+    assert plan_auto.strategy == ExecutionStrategy.WARP_PER_CELL
+    assert plan_auto.block_dim[0] == 4
+
+    # Explicit overrides work across both direct and sum-factorization strategies
+    for strat in (
+        ExecutionStrategy.ONE_THREAD_PER_CELL,
+        ExecutionStrategy.WARP_PER_CELL,
+        ExecutionStrategy.BLOCK_3D_SUMFACT,
+    ):
+        plan_ov = select_launch_plan(ir, scalar_bits=64, strategy_override=strat)
+        assert plan_ov.strategy == strat
+
+    # Forcing sum-factorization on a simplex must raise ValueError
+    tri_dom = _domain("triangle")
+    V_tri = ufl.FunctionSpace(tri_dom, basix.ufl.element("Lagrange", "triangle", 1))
+    ut, vt = ufl.TrialFunction(V_tri), ufl.TestFunction(V_tri)
+    ir_tri = lower_integral_to_ir(
+        analyze_form(ufl.inner(ufl.grad(ut), ufl.grad(vt)) * ufl.dx, mode="action")
+    )
+    with pytest.raises(ValueError, match="non-tensor-product"):
+        select_launch_plan(ir_tri, strategy_override=ExecutionStrategy.BLOCK_3D_SUMFACT)

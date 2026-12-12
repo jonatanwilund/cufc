@@ -98,16 +98,27 @@ def _estimate_occupancy(
     return (active_blocks * threads_per_block) / max(1, max_threads_sm)
 
 
-def _select_simplex_strategy(
+_SUMFACT_STRATEGIES = (
+    ExecutionStrategy.BLOCK_3D_SUMFACT,
+    ExecutionStrategy.BLOCK_2D_ZSWEEP_SUMFACT,
+)
+
+
+def _score_direct_strategies(
     kernel_ir: KernelIR,
     *,
     scalar_bits: int,
     device_info: DeviceInfo | None,
     max_regs_32bit: int,
-    strategy_override: ExecutionStrategy | None,
     subwarp_size_override: int | None,
-) -> tuple[ExecutionStrategy, DofmapLayout, tuple[int, int, int], int, int, int, ScheduledGraph]:
-    """Analytical GPU cost model choosing between 1-thread/cell, sub-warp, and block/cell."""
+) -> tuple[
+    tuple[ExecutionStrategy, DofmapLayout, tuple[int, int, int], int, int, int, ScheduledGraph],
+    float,
+    tuple[ExecutionStrategy, DofmapLayout, tuple[int, int, int], int, int, int, ScheduledGraph],
+    float,
+    tuple[ExecutionStrategy, DofmapLayout, tuple[int, int, int], int, int, int, ScheduledGraph],
+]:
+    """Build and score direct (non-sum-factorized) execution strategies for ``kernel_ir``."""
     scalar_bytes = scalar_bits // 8
     rps = 2 if scalar_bits == 64 else 1
     max_smem_blk = device_info.max_shared_memory_per_block if device_info is not None else 49152
@@ -130,7 +141,6 @@ def _select_simplex_strategy(
         else len(kernel_ir.fluxes)
     )
 
-    # Pre-schedule DAG once (with a conservative baseline) to obtain live register peak
     dag_sched_1tpc = schedule_graph(
         kernel_ir.qpoint_graph,
         kernel_ir.output_roots,
@@ -146,87 +156,59 @@ def _select_simplex_strategy(
         baseline_regs_32bit=20,
     )
 
-    def _build_1tpc() -> tuple[
-        ExecutionStrategy, DofmapLayout, tuple[int, int, int], int, int, int, ScheduledGraph
-    ]:
-        return (
-            ExecutionStrategy.ONE_THREAD_PER_CELL,
-            DofmapLayout.SOA,
-            (128, 1, 1),
-            128,
-            0,
-            18,
-            dag_sched_1tpc,
-        )
+    cand_1tpc = (
+        ExecutionStrategy.ONE_THREAD_PER_CELL,
+        DofmapLayout.SOA,
+        (128, 1, 1),
+        128,
+        0,
+        18,
+        dag_sched_1tpc,
+    )
 
-    def _build_subwarp(
-        tpc: int,
-    ) -> tuple[
-        ExecutionStrategy, DofmapLayout, tuple[int, int, int], int, int, int, ScheduledGraph
-    ]:
-        coord_sc = (n_coord * gdim) if needs_coords else 0
-        coeff_sc = sum(ce.table.scalar_num_dofs * ce.num_components for ce in kernel_ir.coeff_evals)
-        out_sc = n_q * max(1, n_outputs)
-        cell_sc = coord_sc + coeff_sc + out_sc
-        if cell_sc % 2 == 1 and scalar_bits == 32:
-            cell_sc += 1
-        smem_per_cell = max(1, cell_sc) * scalar_bytes
+    tpc_opt = (
+        subwarp_size_override
+        if subwarp_size_override in (4, 8, 16, 32)
+        else _next_pow2_subwarp(max(n_q, n_dofs))
+    )
+    coord_sc = (n_coord * gdim) if needs_coords else 0
+    coeff_sc = sum(ce.table.scalar_num_dofs * ce.num_components for ce in kernel_ir.coeff_evals)
+    out_sc = n_q * max(1, n_outputs)
+    cell_sc = coord_sc + coeff_sc + out_sc
+    if cell_sc % 2 == 1 and scalar_bits == 32:
+        cell_sc += 1
+    smem_per_cell = max(1, cell_sc) * scalar_bytes
 
-        # Pack multiple cells per block so block has 128 threads (4 full warps) when smem permits
-        cpb = max(1, 128 // tpc)
-        while cpb > 1 and cpb * smem_per_cell > max_smem_blk // 2:
-            cpb //= 2
-        # Keep threads_per_block a multiple of 32 when possible so warps are never partial
-        if cpb * tpc < 32:
-            cpb = max(cpb, 32 // tpc)
-        shared_bytes = cpb * smem_per_cell
-        return (
-            ExecutionStrategy.WARP_PER_CELL,
-            DofmapLayout.AOS,
-            (tpc, cpb, 1),
-            cpb,
-            shared_bytes,
-            20,
-            dag_sched_coop,
-        )
+    # Pack multiple cells per block so block has 128 threads (4 full warps) when smem permits
+    cpb = max(1, 128 // tpc_opt)
+    while cpb > 1 and cpb * smem_per_cell > max_smem_blk // 2:
+        cpb //= 2
+    if cpb * tpc_opt < 32:
+        cpb = max(cpb, 32 // tpc_opt)
+    sw_smem = cpb * smem_per_cell
+    cand_subwarp = (
+        ExecutionStrategy.WARP_PER_CELL,
+        DofmapLayout.AOS,
+        (tpc_opt, cpb, 1),
+        cpb,
+        sw_smem,
+        20,
+        dag_sched_coop,
+    )
 
-    def _build_block() -> tuple[
-        ExecutionStrategy, DofmapLayout, tuple[int, int, int], int, int, int, ScheduledGraph
-    ]:
-        threads = min(256, max(32, ((max(n_q, n_dofs) + 31) // 32) * 32))
-        coord_sc = (n_coord * gdim) if needs_coords else 0
-        coeff_sc = sum(ce.table.scalar_num_dofs * ce.num_components for ce in kernel_ir.coeff_evals)
-        out_sc = n_q * max(1, n_outputs)
-        shared_bytes = max(1, coord_sc + coeff_sc + out_sc) * scalar_bytes
-        return (
-            ExecutionStrategy.BLOCK_PER_CELL_SIMPLEX,
-            DofmapLayout.AOS,
-            (threads, 1, 1),
-            1,
-            shared_bytes,
-            22,
-            dag_sched_coop,
-        )
-
-    # Honour explicit overrides first
-    if strategy_override == ExecutionStrategy.ONE_THREAD_PER_CELL:
-        return _build_1tpc()
-    if strategy_override == ExecutionStrategy.WARP_PER_CELL:
-        tpc = (
-            subwarp_size_override
-            if subwarp_size_override in (4, 8, 16, 32)
-            else _next_pow2_subwarp(max(n_q, n_dofs))
-        )
-        return _build_subwarp(tpc)
-    if strategy_override == ExecutionStrategy.BLOCK_PER_CELL_SIMPLEX:
-        return _build_block()
-
-    # High-order simplices exceeding a single warp always use block-per-cell
-    if max(n_q, n_dofs) > 32:
-        return _build_block()
+    blk_threads = min(256, max(32, ((max(n_q, n_dofs) + 31) // 32) * 32))
+    blk_smem = max(1, coord_sc + coeff_sc + out_sc) * scalar_bytes
+    cand_block = (
+        ExecutionStrategy.BLOCK_PER_CELL_SIMPLEX,
+        DofmapLayout.AOS,
+        (blk_threads, 1, 1),
+        1,
+        blk_smem,
+        22,
+        dag_sched_coop,
+    )
 
     # Candidate A: ONE_THREAD_PER_CELL (100% active warp lanes, zero shared memory, zero syncs)
-    # Note: dag_sched.peak_live_scalars already accounts for live Stage 2/3 DAG terminals & roots.
     coord_regs = (n_coord * gdim) if needs_coords else 0
     coeff_regs = sum(ce.table.scalar_num_dofs * ce.num_components for ce in kernel_ir.coeff_evals)
     y_acc_regs = n_dofs * out_bs
@@ -234,34 +216,190 @@ def _select_simplex_strategy(
         coord_regs + coeff_regs + y_acc_regs + dag_sched_1tpc.peak_live_scalars
     )
     occ_1tpc = _estimate_occupancy(est_regs_1tpc, 128, 0, device_info)
-    # Heavily penalize 1-thread/cell when per-thread state exceeds register file without spilling
     spill_penalty_1tpc = 0.1 if est_regs_1tpc > 224 else 1.0
     score_1tpc = occ_1tpc * 1.0 * spill_penalty_1tpc
 
-    # Candidate B: Sub-warp cooperative WARP_PER_CELL (tpc in {4, 8, 16, 32})
-    tpc_opt = (
-        subwarp_size_override
-        if subwarp_size_override in (4, 8, 16, 32)
-        else _next_pow2_subwarp(max(n_q, n_dofs))
-    )
-    subwarp_cand = _build_subwarp(tpc_opt)
-    _, _, sw_bdim, _, sw_smem, _, _ = subwarp_cand
-    sw_threads = sw_bdim[0] * sw_bdim[1] * sw_bdim[2]
+    # Candidate B: Sub-warp cooperative WARP_PER_CELL (tpc in {4, 8, 16, 32}, 2 __syncwarp()s)
+    sw_threads = tpc_opt * cpb
     est_regs_coop = 18 + rps * (out_bs + n_outputs + dag_sched_coop.peak_live_scalars)
     occ_coop = _estimate_occupancy(est_regs_coop, sw_threads, sw_smem, device_info)
-    # Active-lane efficiency across qpoint evaluation (dominant) and DOF scatter
     q_iters = max(1, (n_q + tpc_opt - 1) // tpc_opt)
     d_iters = max(1, (n_dofs + tpc_opt - 1) // tpc_opt)
     eta_q = n_q / (tpc_opt * q_iters)
     eta_d = n_dofs / (tpc_opt * d_iters)
     eta_lanes = 0.7 * eta_q + 0.3 * eta_d
-    # Small overhead factor for shared-memory staging + 2 __syncwarp() barriers
     coop_overhead = 0.85
-    score_coop = occ_coop * eta_lanes * coop_overhead
+    spill_penalty_coop = 0.1 if est_regs_coop > 224 else 1.0
+    score_coop = occ_coop * eta_lanes * coop_overhead * spill_penalty_coop
+
+    return cand_1tpc, score_1tpc, cand_subwarp, score_coop, cand_block
+
+
+def _build_and_score_sumfact_candidate(
+    kernel_ir: KernelIR,
+    *,
+    scalar_bits: int,
+    device_info: DeviceInfo | None,
+    max_regs_32bit: int,
+    use_collocated: bool,
+    strategy_override: ExecutionStrategy | None = None,
+) -> tuple[
+    tuple[ExecutionStrategy, DofmapLayout, tuple[int, int, int], int, int, int, ScheduledGraph],
+    float,
+    int,
+]:
+    """Build and score the tensor-product sum-factorization candidate for ``kernel_ir``."""
+    test_tp = kernel_ir.test_table.tensor_product
+    assert test_tp is not None
+    scalar_bytes = scalar_bits // 8
+    rps = 2 if scalar_bits == 64 else 1
+    max_smem_blk = device_info.max_shared_memory_per_block if device_info is not None else 49152
+
+    dim = test_tp.dim
+    q1 = test_tp.num_q1d[0]
+    p1 = test_tp.num_dofs_1d[0]
+    m1 = max(q1, p1)
+    pad_m1 = _padded_stride(m1)
+    bs_test = kernel_ir.test_table.block_size
+    out_bs = (bs_test * bs_test) if kernel_ir.mode == "block_diagonal" else bs_test
+    n_outputs = (
+        len(kernel_ir.diagonal_terms)
+        if kernel_ir.mode in ("diagonal", "block_diagonal")
+        else len(kernel_ir.fluxes)
+    )
+    needs_coords = (
+        kernel_ir.geometry.needs_jacobian
+        or kernel_ir.geometry.needs_jacobian_inv
+        or kernel_ir.geometry.needs_jacobian_det
+        or kernel_ir.geometry.needs_spatial_coord
+    )
+    n_coord = kernel_ir.coord_table.scalar_num_dofs
+    gdim = kernel_ir.gdim
+    coord_smem = (n_coord * gdim * scalar_bytes) if needs_coords else 0
+
+    if dim == 2:
+        threads_per_cell = m1 * m1
+        smem_per_cell = coord_smem + 3 * m1 * pad_m1 * scalar_bytes
+        target_cells = max(1, min(32, 128 // max(1, threads_per_cell)))
+        while target_cells > 1 and (
+            target_cells * threads_per_cell > 256
+            or target_cells * smem_per_cell > max_smem_blk // 2
+        ):
+            target_cells //= 2
+        strategy = (
+            strategy_override
+            if strategy_override in _SUMFACT_STRATEGIES
+            else ExecutionStrategy.BLOCK_3D_SUMFACT
+        )
+        block_dim = (m1, m1, target_cells)
+        cells_per_block = target_cells
+        shared_bytes = cells_per_block * smem_per_cell
+        baseline_regs = 20
+        eta_q = (q1 * q1) / max(1, threads_per_cell)
+        eta_d = (p1 * p1) / max(1, threads_per_cell)
+    else:
+        use_zsweep = (
+            strategy_override == ExecutionStrategy.BLOCK_2D_ZSWEEP_SUMFACT
+            or (strategy_override is None and m1 > 3)
+        )
+        threads_per_cell = m1 * m1
+        smem_per_cell = coord_smem + 2 * m1 * m1 * pad_m1 * scalar_bytes
+        max_k = 4 if use_zsweep else 32
+        target_cells = max(1, min(max_k, 128 // max(1, threads_per_cell)))
+        while target_cells > 1 and (
+            target_cells * threads_per_cell > 256
+            or target_cells * smem_per_cell > max_smem_blk // 2
+        ):
+            target_cells //= 2
+        if use_zsweep:
+            strategy = ExecutionStrategy.BLOCK_2D_ZSWEEP_SUMFACT
+            block_dim = (m1, m1, target_cells)
+            baseline_regs = 18 + m1 * rps
+        else:
+            strategy = ExecutionStrategy.BLOCK_3D_SUMFACT
+            block_dim = (m1, m1, target_cells)
+            baseline_regs = 22
+        cells_per_block = target_cells
+        shared_bytes = cells_per_block * smem_per_cell
+        eta_q = (q1 * q1) / max(1, threads_per_cell)
+        eta_d = (p1 * p1) / max(1, threads_per_cell)
+
+    dag_sched_sf = schedule_graph(
+        kernel_ir.qpoint_graph,
+        kernel_ir.output_roots,
+        scalar_bits=scalar_bits,
+        max_regs_32bit=max_regs_32bit,
+        baseline_regs_32bit=baseline_regs,
+    )
+    sf_threads = block_dim[0] * block_dim[1] * block_dim[2]
+    est_regs_sf = baseline_regs + rps * (out_bs + n_outputs + dag_sched_sf.peak_live_scalars)
+    occ_sf = _estimate_occupancy(est_regs_sf, sf_threads, shared_bytes, device_info)
+    eta_lanes_sf = 0.7 * eta_q + 0.3 * eta_d
+
+    # Basis-contraction FLOP speedup of sum-factorization vs. direct O(p^d * q^d) contractions
+    direct_work = float((p1**dim) * (q1**dim))
+    if dim == 2:
+        sumfact_work = float(p1 * q1 * (p1 + q1))
+    else:
+        sumfact_work = float(p1 * q1 * (p1 * p1 + p1 * q1 + q1 * q1))
+    if use_collocated:
+        sumfact_work *= 0.7
+    work_speedup = direct_work / max(1.0, sumfact_work)
+
+    # Account for per-component __syncthreads() barriers in shared-memory sum-factorization
+    n_coeff_comps = sum(ce.num_components for ce in kernel_ir.coeff_evals)
+    n_barriers = (1 if needs_coords else 0) + 2 * n_coeff_comps + 2 * out_bs
+    barrier_eff = 1.0 / (1.0 + 0.05 * n_barriers)
+    spill_penalty_sf = 0.1 if est_regs_sf > 224 else 1.0
+    score_sf = occ_sf * eta_lanes_sf * work_speedup * barrier_eff * spill_penalty_sf
+
+    cand_sf = (
+        strategy,
+        DofmapLayout.AOS,
+        block_dim,
+        cells_per_block,
+        shared_bytes,
+        baseline_regs,
+        dag_sched_sf,
+    )
+    return cand_sf, score_sf, pad_m1
+
+
+def _select_simplex_strategy(
+    kernel_ir: KernelIR,
+    *,
+    scalar_bits: int,
+    device_info: DeviceInfo | None,
+    max_regs_32bit: int,
+    strategy_override: ExecutionStrategy | None,
+    subwarp_size_override: int | None,
+) -> tuple[ExecutionStrategy, DofmapLayout, tuple[int, int, int], int, int, int, ScheduledGraph]:
+    """Analytical GPU cost model choosing between 1-thread/cell, sub-warp, and block/cell."""
+    cand_1tpc, score_1tpc, cand_subwarp, score_coop, cand_block = _score_direct_strategies(
+        kernel_ir,
+        scalar_bits=scalar_bits,
+        device_info=device_info,
+        max_regs_32bit=max_regs_32bit,
+        subwarp_size_override=subwarp_size_override,
+    )
+
+    # Honour explicit overrides first
+    if strategy_override == ExecutionStrategy.ONE_THREAD_PER_CELL:
+        return cand_1tpc
+    if strategy_override == ExecutionStrategy.WARP_PER_CELL:
+        return cand_subwarp
+    if strategy_override == ExecutionStrategy.BLOCK_PER_CELL_SIMPLEX:
+        return cand_block
+
+    # High-order cells exceeding a single warp always use block-per-cell
+    n_q = kernel_ir.quadrature.num_points
+    n_dofs = kernel_ir.test_table.scalar_num_dofs
+    if max(n_q, n_dofs) > 32:
+        return cand_block
 
     if score_1tpc >= score_coop:
-        return _build_1tpc()
-    return subwarp_cand
+        return cand_1tpc
+    return cand_subwarp
 
 
 def select_launch_plan(
@@ -275,7 +413,6 @@ def select_launch_plan(
     subwarp_size_override: int | None = None,
 ) -> LaunchPlan:
     """Choose the GPU execution strategy, memory layout, shared memory, and schedule."""
-    scalar_bytes = scalar_bits // 8
     max_smem_per_block = (
         device_info.max_shared_memory_per_block if device_info is not None else 49152
     )
@@ -297,66 +434,80 @@ def select_launch_plan(
         )
     )
 
-    scheduled: ScheduledGraph | None = None
-
-    if can_sumfact and test_tp is not None and strategy_override is None:
-        dim = test_tp.dim
-        q1 = test_tp.num_q1d[0]
-        p1 = test_tp.num_dofs_1d[0]
-        m1 = max(q1, p1)
-        pad_m1 = _padded_stride(m1)
-
-        if dim == 2:
-            # 2D quad: (m1, m1, K) block with shared-memory staging for x/y contractions
-            threads_per_cell = m1 * m1
-            smem_per_cell = 2 * m1 * pad_m1 * scalar_bytes
-            target_cells = max(1, min(16, 128 // max(1, threads_per_cell)))
-            while target_cells > 1 and (
-                target_cells * threads_per_cell > 256
-                or target_cells * smem_per_cell > max_smem_per_block // 2
-            ):
-                target_cells //= 2
-            strategy = ExecutionStrategy.BLOCK_3D_SUMFACT
-            block_dim = (m1, m1, target_cells)
-            cells_per_block = target_cells
-            shared_bytes = cells_per_block * smem_per_cell
-            baseline_regs = 20
+    if strategy_override in _SUMFACT_STRATEGIES:
+        if not (can_sumfact and test_tp is not None):
+            raise ValueError(
+                f"Cannot use strategy {strategy_override.value!r} on non-tensor-product "
+                f"cell {kernel_ir.cell_type.name!r}."
+            )
+        cand_sf, _, pad_stride = _build_and_score_sumfact_candidate(
+            kernel_ir,
+            scalar_bits=scalar_bits,
+            device_info=device_info,
+            max_regs_32bit=max_regs_32bit,
+            use_collocated=use_collocated,
+            strategy_override=strategy_override,
+        )
+        (
+            strategy,
+            dofmap_layout,
+            block_dim,
+            cells_per_block,
+            shared_bytes,
+            baseline_regs,
+            scheduled,
+        ) = cand_sf
+    elif can_sumfact and test_tp is not None and strategy_override is None:
+        cand_sf, score_sf, pad_sf = _build_and_score_sumfact_candidate(
+            kernel_ir,
+            scalar_bits=scalar_bits,
+            device_info=device_info,
+            max_regs_32bit=max_regs_32bit,
+            use_collocated=use_collocated,
+        )
+        n_q = kernel_ir.quadrature.num_points
+        n_dofs = kernel_ir.test_table.scalar_num_dofs
+        if max(n_q, n_dofs) <= 32:
+            # Compare sum-factorization against direct 1-thread/cell and sub-warp strategies
+            # so low-order tensor-product elements (e.g., Q1) avoid unnecessary __syncthreads()
+            # barriers when sum-factorization offers little or no FLOP reduction.
+            cand_1tpc, score_1tpc, cand_subwarp, score_coop, _ = _score_direct_strategies(
+                kernel_ir,
+                scalar_bits=scalar_bits,
+                device_info=device_info,
+                max_regs_32bit=max_regs_32bit,
+                subwarp_size_override=subwarp_size_override,
+            )
+            best_score, best_cand, best_pad = max(
+                (
+                    (score_sf, cand_sf, pad_sf),
+                    (score_1tpc, cand_1tpc, 1),
+                    (score_coop, cand_subwarp, 1),
+                ),
+                key=lambda item: item[0],
+            )
+            _ = best_score
+            (
+                strategy,
+                dofmap_layout,
+                block_dim,
+                cells_per_block,
+                shared_bytes,
+                baseline_regs,
+                scheduled,
+            ) = best_cand
+            pad_stride = best_pad
         else:
-            # 3D hex: 3D block for small m1 <= 3, else 2D slice + z-register sweep for p >= 2..7
-            if m1 <= 3:
-                threads_per_cell = m1 * m1 * m1
-                smem_per_cell = 2 * m1 * m1 * pad_m1 * scalar_bytes
-                target_cells = max(1, min(8, 128 // max(1, threads_per_cell)))
-                while target_cells > 1 and (
-                    target_cells * threads_per_cell > 256
-                    or target_cells * smem_per_cell > max_smem_per_block // 2
-                ):
-                    target_cells //= 2
-                strategy = ExecutionStrategy.BLOCK_3D_SUMFACT
-                block_dim = (m1, m1, m1 * target_cells)
-                cells_per_block = target_cells
-                shared_bytes = cells_per_block * smem_per_cell
-                baseline_regs = 22
-            else:
-                # 2D thread slice (m1, m1) sweeping over z in registers!
-                threads_per_cell = m1 * m1
-                # Two padded 3D scratch slabs (or 2D slices + input/output slabs) per cell
-                smem_per_cell = 2 * m1 * m1 * pad_m1 * scalar_bytes
-                target_cells = max(1, min(4, 128 // max(1, threads_per_cell)))
-                while target_cells > 1 and (
-                    target_cells * threads_per_cell > 256
-                    or target_cells * smem_per_cell > max_smem_per_block // 2
-                ):
-                    target_cells //= 2
-                strategy = ExecutionStrategy.BLOCK_2D_ZSWEEP_SUMFACT
-                block_dim = (m1, m1, target_cells)
-                cells_per_block = target_cells
-                shared_bytes = cells_per_block * smem_per_cell
-                # Account for z-column register array of length m1
-                baseline_regs = 18 + m1 * (2 if scalar_bits == 64 else 1)
-
-        dofmap_layout = DofmapLayout.AOS
-        pad_stride = pad_m1
+            (
+                strategy,
+                dofmap_layout,
+                block_dim,
+                cells_per_block,
+                shared_bytes,
+                baseline_regs,
+                scheduled,
+            ) = cand_sf
+            pad_stride = pad_sf
     else:
         (
             strategy,
@@ -375,15 +526,6 @@ def select_launch_plan(
             subwarp_size_override=subwarp_size_override,
         )
         pad_stride = 1
-
-    if scheduled is None:
-        scheduled = schedule_graph(
-            kernel_ir.qpoint_graph,
-            kernel_ir.output_roots,
-            scalar_bits=scalar_bits,
-            max_regs_32bit=max_regs_32bit,
-            baseline_regs_32bit=baseline_regs,
-        )
 
     threads_per_block = block_dim[0] * block_dim[1] * block_dim[2]
     # Target >=2 active blocks/SM when register & shared-memory budgets allow it.
@@ -404,6 +546,6 @@ def select_launch_plan(
         shared_memory_bytes=shared_bytes,
         shared_pad_stride=pad_stride,
         use_precomputed_qdata=use_qdata,
-        use_collocated_gll=use_collocated,
+        use_collocated_gll=use_collocated and (strategy in _SUMFACT_STRATEGIES),
         scheduled_graph=scheduled,
     )

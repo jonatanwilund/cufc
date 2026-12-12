@@ -461,3 +461,150 @@ def test_ts_coupled_weak_euler_bdf2_and_bjacobi(tmp_path: Path) -> None:
                 assert u_v[mid] > 0.4
             finally:
                 u_vec.destroy()
+
+
+@pytest.mark.gpu
+def test_ts_autotune_multi_integral_quad_and_cache(tmp_path: Path) -> None:
+    """CufcTSProblem(autotune=True) tunes multi-integral Q1 forms with DG0 coeffs & caches."""
+    PETSc = pytest.importorskip("petsc4py.PETSc")
+
+    nx, ny = 8, 4
+    coords, cells = _rect_mesh(nx, ny, "quadrilateral", lx=1.0, ly=0.2)
+    ext_facets, _ = _extract_ext_and_int_facets(cells, "quadrilateral")
+    n_nodes, n_cells = coords.shape[0], cells.shape[0]
+    gamma = 1.4
+
+    domain = ufl.Mesh(basix.ufl.element("Lagrange", "quadrilateral", 1, shape=(2,)))
+    V_U = ufl.FunctionSpace(domain, basix.ufl.element("Lagrange", "quadrilateral", 1, shape=(4,)))
+    V_eps = ufl.FunctionSpace(domain, basix.ufl.element("DG", "quadrilateral", 0))
+    U = ufl.Coefficient(V_U)
+    U_dot = ufl.Coefficient(V_U)
+    U_b = ufl.Coefficient(V_U)
+    eps_c = ufl.Coefficient(V_eps)
+    lam_c = ufl.Constant(domain)
+    W = ufl.TestFunction(V_U)
+    n_vec = ufl.FacetNormal(domain)
+
+    def _flux(q: ufl.Coefficient) -> ufl.tensors.ListTensor:
+        r, mx, my, E = q[0], q[1], q[2], q[3]
+        ux, uy = mx / r, my / r
+        p = (gamma - 1.0) * (E - 0.5 * (mx * mx + my * my) / r)
+        return ufl.as_matrix(
+            [
+                [mx, my],
+                [mx * ux + p, mx * uy],
+                [my * ux, my * uy + p],
+                [(E + p) * ux, (E + p) * uy],
+            ]
+        )
+
+    F_u = _flux(U)
+    F_b = _flux(U_b)
+    p_u = (gamma - 1.0) * (U[3] - 0.5 * (U[1] * U[1] + U[2] * U[2]) / U[0])
+    Fn_wall = ufl.as_vector([0.0, p_u * n_vec[0], p_u * n_vec[1], 0.0])
+    Fn_far = 0.5 * (F_u * n_vec + F_b * n_vec) + 0.5 * lam_c * (U - U_b)
+    is_wall = ufl.gt(abs(n_vec[1]), 0.5)
+    Fn_bc = ufl.as_vector([ufl.conditional(is_wall, Fn_wall[k], Fn_far[k]) for k in range(4)])
+
+    dx_q = ufl.dx(metadata={"quadrature_degree": 2})
+    ds_q = ufl.ds(metadata={"quadrature_degree": 2})
+    F_euler = (
+        ufl.inner(U_dot, W)
+        - ufl.inner(F_u, ufl.grad(W))
+        + eps_c * ufl.inner(ufl.grad(U), ufl.grad(W))
+    ) * dx_q + ufl.inner(Fn_bc, W) * ds_q
+
+    rho0 = np.where(coords[:, 0] < 0.5, 1.0, 0.125)
+    p0 = np.where(coords[:, 0] < 0.5, 1.0, 0.1)
+    U0 = np.column_stack([rho0, np.zeros(n_nodes), np.zeros(n_nodes), p0 / (gamma - 1.0)])
+    dg0_dm = np.arange(n_cells, dtype=np.int32)[:, None]
+    eps0 = np.full(n_cells, 1e-2, dtype=np.float64)
+    opts = CompileOptions(cache_dir=tmp_path, use_cache=True)
+
+    with MeshGPU(coords, cells, cells, block_size=4, scalar_type="float64") as mesh:
+        mesh.set_exterior_facets(ext_facets)
+
+        # First call tunes and caches both ifunction and ijac_action
+        with CufcTSProblem(
+            F_euler,
+            U,
+            U_dot,
+            mesh,
+            coeff_arrays={U_b: U0.ravel(), eps_c: eps0},
+            coeff_dofmaps={eps_c: dg0_dm},
+            constants={lam_c: float(np.sqrt(gamma))},
+            compile_options=opts,
+            warn_on_spills=False,
+            autotune=True,
+        ) as prob_tuned:
+            assert not prob_tuned.autotune_results["ifunction"].from_cache
+            assert not prob_tuned.autotune_results["ijac_action"].from_cache
+            assert prob_tuned.ifunction_op.compiled.stats.local_size_bytes == 0
+            assert prob_tuned.ijac_action_op.compiled.stats.local_size_bytes == 0
+
+            u_vec = prob_tuned.create_vec()
+            try:
+                u_vec.setArray(U0.ravel())
+                prob_tuned.ts.setTime(0.0)
+                prob_tuned.ts.setMaxSteps(2)
+                prob_tuned.ts.setTimeStep(5e-3)
+                prob_tuned.ksp.setType(PETSc.KSP.Type.BCGS)
+                prob_tuned.ts.solve(u_vec)
+                assert prob_tuned.ts.getConvergedReason() > 0
+                sol_tuned = u_vec.getArray(readonly=True).copy()
+            finally:
+                u_vec.destroy()
+
+        # Second call hits disk autotune cache immediately and matches baseline numerics
+        with CufcTSProblem(
+            F_euler,
+            U,
+            U_dot,
+            mesh,
+            coeff_arrays={U_b: U0.ravel(), eps_c: eps0},
+            coeff_dofmaps={eps_c: dg0_dm},
+            constants={lam_c: float(np.sqrt(gamma))},
+            compile_options=opts,
+            warn_on_spills=False,
+            autotune=True,
+        ) as prob_cached:
+            assert prob_cached.autotune_results["ifunction"].from_cache
+            assert prob_cached.autotune_results["ijac_action"].from_cache
+            u_vec = prob_cached.create_vec()
+            try:
+                u_vec.setArray(U0.ravel())
+                prob_cached.ts.setTime(0.0)
+                prob_cached.ts.setMaxSteps(2)
+                prob_cached.ts.setTimeStep(5e-3)
+                prob_cached.ksp.setType(PETSc.KSP.Type.BCGS)
+                prob_cached.ts.solve(u_vec)
+                sol_cached = u_vec.getArray(readonly=True).copy()
+            finally:
+                u_vec.destroy()
+
+        with CufcTSProblem(
+            F_euler,
+            U,
+            U_dot,
+            mesh,
+            coeff_arrays={U_b: U0.ravel(), eps_c: eps0},
+            coeff_dofmaps={eps_c: dg0_dm},
+            constants={lam_c: float(np.sqrt(gamma))},
+            compile_options=opts,
+            warn_on_spills=False,
+            autotune=False,
+        ) as prob_base:
+            u_vec = prob_base.create_vec()
+            try:
+                u_vec.setArray(U0.ravel())
+                prob_base.ts.setTime(0.0)
+                prob_base.ts.setMaxSteps(2)
+                prob_base.ts.setTimeStep(5e-3)
+                prob_base.ksp.setType(PETSc.KSP.Type.BCGS)
+                prob_base.ts.solve(u_vec)
+                sol_base = u_vec.getArray(readonly=True).copy()
+            finally:
+                u_vec.destroy()
+
+        np.testing.assert_allclose(sol_tuned, sol_base, rtol=1e-10, atol=1e-11)
+        np.testing.assert_allclose(sol_cached, sol_base, rtol=1e-10, atol=1e-11)

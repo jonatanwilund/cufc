@@ -736,8 +736,16 @@ def _compile_single_integral(
             scalar_type=scalar_type,
         )
     else:
-        sf_plan = plan_sum_factorization(ir)
-        if sf_plan is not None:
+        if plan.strategy in (
+            ExecutionStrategy.BLOCK_3D_SUMFACT,
+            ExecutionStrategy.BLOCK_2D_ZSWEEP_SUMFACT,
+        ):
+            sf_plan = plan_sum_factorization(ir)
+            if sf_plan is None:
+                raise ValueError(
+                    f"Strategy {plan.strategy.value!r} requires a tensor-product element "
+                    f"compatible with sum-factorization (cell={ir.cell_type.name})."
+                )
             source, actual_block, actual_cpb, actual_layout = generate_tensor_cuda_source(
                 ir,
                 sf_plan,

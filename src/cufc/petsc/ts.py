@@ -10,6 +10,7 @@ import numpy as np
 import numpy.typing as npt
 import ufl
 
+from cufc.jit.autotune import TuneResult, autotune_form
 from cufc.jit.introspection import _import_cuda_core
 from cufc.jit.nvrtc_backend import CompileOptions, compile_cuda_kernel, to_device
 from cufc.optimize.strategy import DofmapLayout
@@ -197,6 +198,7 @@ class CufcTSProblem:
         max_regs_32bit: int = 64,
         compile_options: CompileOptions | None = None,
         warn_on_spills: bool = True,
+        autotune: bool = False,
     ) -> None:
         PETSc = _import_petsc()
         scalar_type = petsc_scalar_type()
@@ -219,18 +221,7 @@ class CufcTSProblem:
         self._warn_on_spills = warn_on_spills
         self._stream = get_petsc_stream()
 
-        # 1. Compile IFunction F(t, u, u_dot; v)
-        self.ifunction_op: MatrixFreeOperator = compile_form(
-            ifunction_form,
-            mode="residual",
-            scalar_type=scalar_type,
-            device_id=mesh.device_id,
-            max_regs_32bit=max_regs_32bit,
-            compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
-        )
-
-        # 2. Construct and compile exact shifted IJacobian: dF/du + shift * dF/du_dot
+        # Construct symbolic shifted IJacobian: dF/du + shift * dF/du_dot
         domains = ifunction_form.ufl_domains()
         if not domains:
             raise ValueError("ifunction_form has no UFL domain.")
@@ -241,19 +232,135 @@ class CufcTSProblem:
             ifunction_form, state_dot, d_u
         )
         self._ijac_form = ijac_form
-
         dx_coeff = ufl.Coefficient(V_state)
         ijac_action_form = ufl.action(ijac_form, dx_coeff)
-        self.ijac_action_op: MatrixFreeOperator = compile_form(
-            ijac_action_form,
-            mode="action",
-            action_coefficient=dx_coeff,
-            scalar_type=scalar_type,
-            device_id=mesh.device_id,
-            max_regs_32bit=max_regs_32bit,
-            compile_options=compile_options,
-            warn_on_spills=warn_on_spills,
-        )
+
+        # Initialize constant table & user auxiliary coefficient buffers/dofmaps before
+        # compilation so optional GPU auto-tuning benchmarks with live mesh dofmaps & data.
+        self._owned_buffers: list[Any] = []
+        self._const_table = _ConstantTable(mesh, self._stream)
+        self._ifunc_orig_consts = tuple(ifunction_form.constants())
+        if time_constant is not None:
+            self._const_table.set_initial(time_constant, 0.0)
+        self._const_table.set_initial(self._shift_const, 1.0)
+        if constants is not None:
+            if isinstance(constants, Mapping):
+                for c_obj, val in constants.items():
+                    self._const_table.set_initial(c_obj, float(val))
+            else:
+                seq = np.asarray(constants, dtype=np.float64).ravel()
+                if seq.size != len(self._ifunc_orig_consts):
+                    raise ValueError(
+                        f"Positional `constants` length {seq.size} does not match "
+                        f"ifunction_form.constants() length {len(self._ifunc_orig_consts)}. "
+                        "Pass a dict[ufl.Constant, float] when rhs_form introduces extra constants."
+                    )
+                for c_obj, val in zip(self._ifunc_orig_consts, seq, strict=True):
+                    self._const_table.set_initial(c_obj, float(val))
+
+        self._block_jacobi_pc: CufcBlockJacobiPC | None = None
+        self._bdiag_u_idx: int | None = None
+        self._bdiag_udot_idx: int | None = None
+        self._jac_scale: float = 1.0
+        self._orig_ifunc_coeffs: tuple[ufl.Coefficient, ...] = tuple(ifunction_form.coefficients())
+        self._coeff_bufs_by_obj: dict[ufl.Coefficient, Any] = {}
+        self._coeff_dms_by_obj: dict[ufl.Coefficient, dict[DofmapLayout, Any]] = {}
+        self._ifunc_coeff_bufs: dict[int, Any] = {}
+        self._ijac_coeff_bufs: dict[int, Any] = {}
+        self._idiag_coeff_bufs: dict[int, Any] = {}
+        self._rhs_coeff_bufs: dict[int, Any] = {}
+        self._ifunc_coeff_dms: dict[int, Any] = {}
+        self._ijac_coeff_dms: dict[int, Any] = {}
+        self._idiag_coeff_dms: dict[int, Any] = {}
+        self._rhs_coeff_dms: dict[int, Any] = {}
+
+        if coeff_arrays:
+            for key, arr in coeff_arrays.items():
+                coeff_obj = self._resolve_coeff_key(key)
+                buf = to_device(
+                    np.asarray(arr, dtype=mesh.dtype), device=mesh.device, stream=self._stream
+                )
+                self._owned_buffers.append(buf)
+                self._coeff_bufs_by_obj[coeff_obj] = buf
+
+        if coeff_dofmaps:
+            for key, dm_arr in coeff_dofmaps.items():
+                coeff_obj = self._resolve_coeff_key(key)
+                dm_aos = np.ascontiguousarray(dm_arr, dtype=np.int32)
+                dm_soa = np.ascontiguousarray(dm_aos.T)
+                b_aos = to_device(dm_aos, device=mesh.device, stream=self._stream)
+                b_soa = to_device(dm_soa, device=mesh.device, stream=self._stream)
+                self._owned_buffers.extend((b_aos, b_soa))
+                self._coeff_dms_by_obj[coeff_obj] = {
+                    DofmapLayout.AOS: b_aos,
+                    DofmapLayout.SOA: b_soa,
+                }
+
+        self.autotune_results: dict[str, TuneResult] = {}
+        tune_cache_dir = compile_options.cache_dir if compile_options is not None else None
+        tune_use_cache = compile_options.use_cache if compile_options is not None else True
+
+        def _const_vals_for(form: ufl.Form) -> list[float] | None:
+            fconsts = form.constants()
+            if not fconsts:
+                return None
+            return [self._const_table._values.get(c, 1.0) for c in fconsts]
+
+        # 1. Compile (or auto-tune) IFunction F(t, u, u_dot; v)
+        if autotune:
+            res_if = autotune_form(
+                ifunction_form,
+                mesh,
+                mode="residual",
+                scalar_type=scalar_type,
+                use_cache=tune_use_cache,
+                benchmark_on_cache_hit=False,
+                cache_dir=tune_cache_dir,
+                coeff_buffers=self._coeff_bufs_by_obj,
+                coeff_dofmaps=self._coeff_dms_by_obj,
+                constants=_const_vals_for(ifunction_form),
+            )
+            self.autotune_results["ifunction"] = res_if
+            self.ifunction_op: MatrixFreeOperator = res_if.best_operator
+        else:
+            self.ifunction_op = compile_form(
+                ifunction_form,
+                mode="residual",
+                scalar_type=scalar_type,
+                device_id=mesh.device_id,
+                max_regs_32bit=max_regs_32bit,
+                compile_options=compile_options,
+                warn_on_spills=warn_on_spills,
+            )
+
+        # 2. Compile (or auto-tune) exact shifted IJacobian action
+        if autotune:
+            res_ij = autotune_form(
+                ijac_action_form,
+                mesh,
+                mode="action",
+                action_coefficient=dx_coeff,
+                scalar_type=scalar_type,
+                use_cache=tune_use_cache,
+                benchmark_on_cache_hit=False,
+                cache_dir=tune_cache_dir,
+                coeff_buffers=self._coeff_bufs_by_obj,
+                coeff_dofmaps=self._coeff_dms_by_obj,
+                constants=_const_vals_for(ijac_action_form),
+            )
+            self.autotune_results["ijac_action"] = res_ij
+            self.ijac_action_op: MatrixFreeOperator = res_ij.best_operator
+        else:
+            self.ijac_action_op = compile_form(
+                ijac_action_form,
+                mode="action",
+                action_coefficient=dx_coeff,
+                scalar_type=scalar_type,
+                device_id=mesh.device_id,
+                max_regs_32bit=max_regs_32bit,
+                compile_options=compile_options,
+                warn_on_spills=warn_on_spills,
+            )
 
         # 3. Compile exact shifted IJacobian diagonal
         self.ijac_diag_op: MatrixFreeOperator = compile_form(
@@ -292,27 +399,6 @@ class CufcTSProblem:
             self._find_coeff_index(self.rhs_op, state) if self.rhs_op is not None else None
         )
 
-        # Build canonical constant table (user constants + time_constant + _shift_const)
-        self._const_table = _ConstantTable(mesh, self._stream)
-        self._ifunc_orig_consts = tuple(ifunction_form.constants())
-        if time_constant is not None:
-            self._const_table.set_initial(time_constant, 0.0)
-        self._const_table.set_initial(self._shift_const, 1.0)
-        if constants is not None:
-            if isinstance(constants, Mapping):
-                for c_obj, val in constants.items():
-                    self._const_table.set_initial(c_obj, float(val))
-            else:
-                seq = np.asarray(constants, dtype=np.float64).ravel()
-                if seq.size != len(self._ifunc_orig_consts):
-                    raise ValueError(
-                        f"Positional `constants` length {seq.size} does not match "
-                        f"ifunction_form.constants() length {len(self._ifunc_orig_consts)}. "
-                        "Pass a dict[ufl.Constant, float] when rhs_form introduces extra constants."
-                    )
-                for c_obj, val in zip(self._ifunc_orig_consts, seq, strict=True):
-                    self._const_table.set_initial(c_obj, float(val))
-
         self._ifunc_const_buf = self._const_table.register_operator(self.ifunction_op)
         self._ijac_const_buf = self._const_table.register_operator(self.ijac_action_op)
         self._idiag_const_buf = self._const_table.register_operator(self.ijac_diag_op)
@@ -320,8 +406,12 @@ class CufcTSProblem:
             self._const_table.register_operator(self.rhs_op) if self.rhs_op is not None else None
         )
 
+        if self._coeff_bufs_by_obj:
+            self._sync_coeff_buf_maps()
+        if self._coeff_dms_by_obj:
+            self._sync_coeff_dm_maps()
+
         # Persistent GPU state snapshots for Jacobian evaluation
-        self._owned_buffers: list[Any] = []
         n = mesh.total_dofs
         self._u_jac_vec = create_cuda_vec(n, comm=self.comm, block_size=mesh.block_size)
         self._u_jac_vec.set(0.0)
@@ -336,47 +426,6 @@ class CufcTSProblem:
                 stream=self._stream,
             )
             self._owned_buffers.append(self._d_g_bc)
-
-        # Auxiliary coefficient buffers & dofmaps mapped by UFL Coefficient object
-        self._block_jacobi_pc: CufcBlockJacobiPC | None = None
-        self._bdiag_u_idx: int | None = None
-        self._bdiag_udot_idx: int | None = None
-        self._jac_scale: float = 1.0
-        self._orig_ifunc_coeffs: tuple[ufl.Coefficient, ...] = tuple(ifunction_form.coefficients())
-        self._coeff_bufs_by_obj: dict[ufl.Coefficient, Any] = {}
-        self._coeff_dms_by_obj: dict[ufl.Coefficient, dict[DofmapLayout, Any]] = {}
-        self._ifunc_coeff_bufs: dict[int, Any] = {}
-        self._ijac_coeff_bufs: dict[int, Any] = {}
-        self._idiag_coeff_bufs: dict[int, Any] = {}
-        self._rhs_coeff_bufs: dict[int, Any] = {}
-        self._ifunc_coeff_dms: dict[int, Any] = {}
-        self._ijac_coeff_dms: dict[int, Any] = {}
-        self._idiag_coeff_dms: dict[int, Any] = {}
-        self._rhs_coeff_dms: dict[int, Any] = {}
-
-        if coeff_arrays:
-            for key, arr in coeff_arrays.items():
-                coeff_obj = self._resolve_coeff_key(key)
-                buf = to_device(
-                    np.asarray(arr, dtype=mesh.dtype), device=mesh.device, stream=self._stream
-                )
-                self._owned_buffers.append(buf)
-                self._coeff_bufs_by_obj[coeff_obj] = buf
-            self._sync_coeff_buf_maps()
-
-        if coeff_dofmaps:
-            for key, dm_arr in coeff_dofmaps.items():
-                coeff_obj = self._resolve_coeff_key(key)
-                dm_aos = np.ascontiguousarray(dm_arr, dtype=np.int32)
-                dm_soa = np.ascontiguousarray(dm_aos.T)
-                b_aos = to_device(dm_aos, device=mesh.device, stream=self._stream)
-                b_soa = to_device(dm_soa, device=mesh.device, stream=self._stream)
-                self._owned_buffers.extend((b_aos, b_soa))
-                self._coeff_dms_by_obj[coeff_obj] = {
-                    DofmapLayout.AOS: b_aos,
-                    DofmapLayout.SOA: b_soa,
-                }
-            self._sync_coeff_dm_maps()
 
         # BC residual helper kernel (f[bc] = u[bc] - g[bc])
         ctype = "float" if scalar_type == "float32" else "double"

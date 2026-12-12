@@ -131,3 +131,86 @@ def test_autotune_form_searches_caches_and_preserves_numerics(tmp_path: Path) ->
             rtol=1e-12,
             atol=1e-12,
         )
+
+
+@pytest.mark.gpu
+def test_autotune_races_all_strategies_on_distorted_q1_quad(tmp_path: Path) -> None:
+    from cufc.frontend import analyze_form
+    from cufc.ir import lower_integral_to_ir
+    from cufc.jit.autotune import _generate_candidate_configs
+    from cufc.jit.introspection import get_device_info
+    from cufc.optimize.strategy import ExecutionStrategy
+    from tests.correctness.test_simplex_mvp import _unit_square_quads
+
+    coords, cells = _unit_square_quads(6, 6)
+    # Distort interior vertices so the quad Jacobian is genuinely non-affine
+    coords = coords.copy()
+    coords[:, 0] += 0.04 * np.sin(np.pi * coords[:, 0]) * np.sin(np.pi * coords[:, 1])
+    coords[:, 1] += 0.03 * np.sin(np.pi * coords[:, 0]) * np.sin(np.pi * coords[:, 1])
+
+    dom = ufl.Mesh(basix.ufl.element("Lagrange", "quadrilateral", 1, shape=(2,)))
+    V = ufl.FunctionSpace(dom, basix.ufl.element("Lagrange", "quadrilateral", 1))
+    u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
+    a = (ufl.inner(ufl.grad(u), ufl.grad(v)) + u * v) * ufl.dx(metadata={"quadrature_degree": 2})
+
+    ir = lower_integral_to_ir(analyze_form(a, mode="action"))
+    cand_strats = {
+        c.strategy for c in _generate_candidate_configs(ir, get_device_info(0), "float64")
+    }
+    assert ExecutionStrategy.ONE_THREAD_PER_CELL.value in cand_strats
+    assert ExecutionStrategy.WARP_PER_CELL.value in cand_strats
+    assert ExecutionStrategy.BLOCK_3D_SUMFACT.value in cand_strats
+
+    n_dofs = coords.shape[0]
+    x = np.random.default_rng(41).standard_normal(n_dofs)
+    with MeshGPU(coords, cells, cells, num_dofs=n_dofs, scalar_type="float64") as mesh:
+        # Verify all 3 strategies agree to machine precision on non-affine Q1 quads
+        ref_op = compile_form(
+            a,
+            mode="action",
+            strategy=ExecutionStrategy.BLOCK_3D_SUMFACT,
+            compile_options=CompileOptions(cache_dir=tmp_path),
+        )
+        y_ref = ref_op.apply_numpy(mesh, x)
+        for strat in (ExecutionStrategy.ONE_THREAD_PER_CELL, ExecutionStrategy.WARP_PER_CELL):
+            op_s = compile_form(
+                a,
+                mode="action",
+                strategy=strat,
+                compile_options=CompileOptions(cache_dir=tmp_path),
+            )
+            assert op_s.compiled.stats.local_size_bytes == 0
+            np.testing.assert_allclose(op_s.apply_numpy(mesh, x), y_ref, rtol=1e-12, atol=1e-12)
+
+        # Auto-tune across all 3 strategies, verify spill-free winner & fast cache hit
+        res1 = autotune_form(
+            a,
+            mesh,
+            mode="action",
+            warmup=1,
+            repeats=5,
+            cache_dir=tmp_path,
+            use_cache=True,
+        )
+        assert not res1.from_cache
+        assert res1.best_config.strategy in cand_strats
+        assert res1.best_report.kernel_stats.local_size_bytes == 0
+        np.testing.assert_allclose(
+            res1.best_operator.apply_numpy(mesh, x), y_ref, rtol=1e-12, atol=1e-12
+        )
+
+        res2 = autotune_form(
+            a,
+            mesh,
+            mode="action",
+            warmup=1,
+            repeats=5,
+            cache_dir=tmp_path,
+            use_cache=True,
+            benchmark_on_cache_hit=False,
+        )
+        assert res2.from_cache
+        assert res2.best_config == res1.best_config
+        np.testing.assert_allclose(
+            res2.best_operator.apply_numpy(mesh, x), y_ref, rtol=1e-12, atol=1e-12
+        )

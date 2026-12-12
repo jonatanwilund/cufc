@@ -642,6 +642,7 @@ def run_sod_simulation(
     linesearch: Literal["basic", "bt"] = "basic",
     use_ew: bool = True,
     ksp_rtol: float | None = None,
+    autotune: bool = False,
     save_every: int = 10,
     out_dir: Path = Path("output/sod_bdf_rv"),
 ) -> None:
@@ -767,6 +768,7 @@ def run_sod_simulation(
             bdf_order=bdf_order,
             adapt_type=adapt_type,
             warn_on_spills=False,
+            autotune=autotune,
         ) as prob:
             ts = prob.ts
             snes = prob.snes
@@ -1192,6 +1194,11 @@ def main() -> None:
         help="Fixed inner KSP relative tolerance (disables Eisenstat-Walker when set)",
     )
     parser.add_argument(
+        "--autotune",
+        action="store_true",
+        help="Empirically auto-tune GPU kernel strategies & launch configs (cached on disk)",
+    )
+    parser.add_argument(
         "--save-every",
         type=int,
         default=10,
@@ -1222,6 +1229,7 @@ def main() -> None:
         linesearch=args.linesearch,
         use_ew=not args.no_ew,
         ksp_rtol=args.ksp_rtol,
+        autotune=args.autotune,
         save_every=args.save_every,
         out_dir=args.out,
     )
