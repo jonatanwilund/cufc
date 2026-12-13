@@ -10,7 +10,9 @@ import ufl
 import ufl.algorithms
 from ufl.algorithms.formdata import FormData
 
-FormMode = Literal["action", "residual", "diagonal", "block_diagonal", "adjoint_action", "raw"]
+FormMode = Literal[
+    "action", "residual", "diagonal", "block_diagonal", "adjoint_action", "scalar", "raw"
+]
 
 _CELL_NAME_TO_BASIX: dict[str, basix.CellType] = {
     "interval": basix.CellType.interval,
@@ -192,8 +194,12 @@ def analyze_form(
         if len(form.arguments()) == 2:
             working_form, act_coeff = prepare_action_form(form, coefficient=action_coefficient)
         elif len(form.arguments()) != 1:
+            hint = (
+                " Use mode='scalar' for rank-0 functionals." if len(form.arguments()) == 0 else ""
+            )
             raise ValueError(
-                f"mode='action' requires a rank-1 or rank-2 form, got rank {len(form.arguments())}."
+                f"mode='action' requires a rank-1 or rank-2 form, "
+                f"got rank {len(form.arguments())}.{hint}"
             )
     elif mode == "adjoint_action":
         working_form, act_coeff = prepare_adjoint_action_form(form, coefficient=action_coefficient)
@@ -201,6 +207,12 @@ def analyze_form(
         if len(form.arguments()) != 1:
             raise ValueError(
                 f"mode='residual' requires a rank-1 form, got rank {len(form.arguments())}."
+            )
+    elif mode == "scalar":
+        if len(form.arguments()) != 0:
+            raise ValueError(
+                f"mode='scalar' requires a rank-0 functional (no Trial/TestFunction arguments), "
+                f"got rank {len(form.arguments())}."
             )
     elif mode in ("diagonal", "block_diagonal"):
         args = form.arguments()

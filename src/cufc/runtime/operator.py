@@ -123,15 +123,21 @@ class MatrixFreeOperator:
         use_test_bc_mask: bool = True,
     ) -> list[Any]:
         layout = self.dofmap_layout
-        y_bc_arg: Any = (
-            mesh.d_bc_mask if (use_test_bc_mask and mesh.d_bc_mask is not None) else np.uint64(0)
-        )
-        if trial_bc_mask is not None:
-            x_bc_arg: Any = trial_bc_mask
-        elif use_test_bc_mask and mesh.d_bc_mask is not None:
-            x_bc_arg = mesh.d_bc_mask
+        if self.ir.mode == "scalar":
+            y_bc_arg: Any = np.uint64(0)
+            x_bc_arg: Any = np.uint64(0)
         else:
-            x_bc_arg = np.uint64(0)
+            y_bc_arg = (
+                mesh.d_bc_mask
+                if (use_test_bc_mask and mesh.d_bc_mask is not None)
+                else np.uint64(0)
+            )
+            if trial_bc_mask is not None:
+                x_bc_arg = trial_bc_mask
+            elif use_test_bc_mask and mesh.d_bc_mask is not None:
+                x_bc_arg = mesh.d_bc_mask
+            else:
+                x_bc_arg = np.uint64(0)
         if self.ir.integral_type == "exterior_facet":
             if mesh.d_exterior_facets is None or mesh.num_exterior_facets == 0:
                 return []
@@ -273,7 +279,7 @@ class MatrixFreeOperator:
             )
 
         # Enforce Dirichlet BC row identity on square operators (y[bc] = x[bc] or d[bc] = 1)
-        if apply_bc_identity and mesh.d_bc_mask is not None:
+        if apply_bc_identity and mesh.d_bc_mask is not None and self.ir.mode != "scalar":
             n_tot = mesh.total_dofs
             bc_grid = (n_tot + 255) // 256
             if self.ir.mode == "diagonal":
@@ -316,11 +322,12 @@ class MatrixFreeOperator:
                 d_x = to_device(np.asarray(x, dtype=self.dtype), device=dev, stream=stream)
                 owned_bufs.append(d_x)
 
-            out_len = (
-                mesh.num_scalar_dofs * mesh.block_size * mesh.block_size
-                if self.ir.mode == "block_diagonal"
-                else mesh.total_dofs
-            )
+            if self.ir.mode == "scalar":
+                out_len = 1
+            elif self.ir.mode == "block_diagonal":
+                out_len = mesh.num_scalar_dofs * mesh.block_size * mesh.block_size
+            else:
+                out_len = mesh.total_dofs
             d_y = dev.allocate(out_len * self.dtype.itemsize, stream=stream)
             owned_bufs.append(d_y)
 
@@ -362,6 +369,64 @@ class MatrixFreeOperator:
         if self.ir.mode != "diagonal":
             raise ValueError(f"diagonal_numpy requires mode='diagonal', got {self.ir.mode!r}.")
         return self.apply_numpy(mesh, None, coeff_arrays=coeff_arrays, constants=constants)
+
+    def scalar_numpy(
+        self,
+        mesh: MeshGPU,
+        *,
+        coeff_arrays: dict[int, npt.NDArray[Any]] | None = None,
+        coeff_buffers: dict[int, Any] | None = None,
+        coeff_dofmaps: dict[int, Any] | None = None,
+        constants: npt.NDArray[Any] | list[float] | None = None,
+        constants_buffer: Any | None = None,
+    ) -> float:
+        """Evaluate a ``mode='scalar'`` rank-0 UFL functional on GPU and return a Python float."""
+        if self.ir.mode != "scalar":
+            raise ValueError(f"scalar_numpy requires mode='scalar', got {self.ir.mode!r}.")
+        dev = mesh.device
+        stream = mesh.stream
+        owned_bufs: list[Any] = []
+        try:
+            d_y = dev.allocate(self.dtype.itemsize, stream=stream)
+            owned_bufs.append(d_y)
+
+            c_bufs: dict[int, Any] = dict(coeff_buffers) if coeff_buffers else {}
+            if coeff_arrays:
+                for idx, arr in coeff_arrays.items():
+                    if idx in c_bufs:
+                        raise ValueError(
+                            f"Coefficient index {idx} provided in both "
+                            "`coeff_arrays` and `coeff_buffers`."
+                        )
+                    cb = to_device(np.asarray(arr, dtype=self.dtype), device=dev, stream=stream)
+                    c_bufs[idx] = cb
+                    owned_bufs.append(cb)
+
+            const_buf = constants_buffer
+            if constants is not None:
+                if const_buf is not None:
+                    raise ValueError(
+                        "Provide either `constants` or `constants_buffer`, not both."
+                    )
+                const_buf = to_device(
+                    np.asarray(constants, dtype=self.dtype), device=dev, stream=stream
+                )
+                owned_bufs.append(const_buf)
+
+            self.apply_device(
+                mesh,
+                None,
+                d_y,
+                stream=stream,
+                coeff_buffers=c_bufs or None,
+                coeff_dofmaps=coeff_dofmaps,
+                constants_buffer=const_buf,
+                zero_output=True,
+            )
+            return float(from_device(d_y, (1,), self.dtype, stream=stream)[0])
+        finally:
+            for buf in owned_bufs:
+                buf.close()
 
     def bind(
         self,
@@ -451,11 +516,12 @@ class BoundOperator:
         self.mesh = mesh
         self._mode = op.ir.mode
         self.apply_bc_identity = apply_bc_identity
-        default_out = (
-            mesh.num_scalar_dofs * mesh.block_size * mesh.block_size
-            if op.ir.mode == "block_diagonal"
-            else mesh.total_dofs
-        )
+        if op.ir.mode == "scalar":
+            default_out = 1
+        elif op.ir.mode == "block_diagonal":
+            default_out = mesh.num_scalar_dofs * mesh.block_size * mesh.block_size
+        else:
+            default_out = mesh.total_dofs
         self.y_nbytes = y_nbytes if y_nbytes is not None else default_out * op.dtype.itemsize
         self._cc = _import_cuda_core()
         self._cudrv = _import_cuda_driver()
@@ -490,7 +556,7 @@ class BoundOperator:
         self._bc_add_args: list[Any] | None = None
         self._bc_diag_args: list[Any] | None = None
 
-        if apply_bc_identity and mesh.d_bc_mask is not None:
+        if apply_bc_identity and mesh.d_bc_mask is not None and self._mode != "scalar":
             n_tot = mesh.total_dofs
             bc_grid = (n_tot + 255) // 256
             n_arg = np.int32(n_tot)
@@ -534,13 +600,17 @@ class BoundOperator:
         placeholder: Any,
     ) -> _BoundStage | None:
         layout = sub_op.dofmap_layout
-        y_bc_arg: Any = mesh.d_bc_mask if mesh.d_bc_mask is not None else placeholder
-        if trial_bc_mask is not None:
-            x_bc_arg: Any = trial_bc_mask
-        elif mesh.d_bc_mask is not None:
-            x_bc_arg = mesh.d_bc_mask
+        if sub_op.ir.mode == "scalar":
+            y_bc_arg: Any = placeholder
+            x_bc_arg: Any = placeholder
         else:
-            x_bc_arg = placeholder
+            y_bc_arg = mesh.d_bc_mask if mesh.d_bc_mask is not None else placeholder
+            if trial_bc_mask is not None:
+                x_bc_arg = trial_bc_mask
+            elif mesh.d_bc_mask is not None:
+                x_bc_arg = mesh.d_bc_mask
+            else:
+                x_bc_arg = placeholder
 
         if sub_op.ir.integral_type == "exterior_facet":
             if mesh.d_exterior_facets is None or mesh.num_exterior_facets == 0:

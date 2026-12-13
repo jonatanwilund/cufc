@@ -5,6 +5,7 @@ from __future__ import annotations
 from cufc.codegen.cuda_emitter import (
     ScalarTypeName,
     cpp_scalar_type,
+    emit_block_reduce_sum_helper,
     emit_constant_array,
     emit_scheduled_dag,
     format_literal,
@@ -224,8 +225,10 @@ def generate_facet_cuda_source(
     scalar_type: ScalarTypeName = "float64",
 ) -> tuple[str, tuple[int, int, int], int, DofmapLayout]:
     """Generate CUDA C++ kernel for an exterior (``ds``) or interior (``dS``) facet integral."""
+    is_scalar = ir.mode == "scalar"
     assert ir.facet_quadrature is not None
-    assert ir.facet_test_table is not None
+    if not is_scalar:
+        assert ir.facet_test_table is not None
     assert ir.facet_coord_table is not None
 
     is_interior = ir.integral_type == "interior_facet"
@@ -235,8 +238,8 @@ def generate_facet_cuda_source(
     tdim = ir.tdim
     fdim = tdim - 1
     n_qf = fq.num_points
-    n_test = ir.facet_test_table.scalar_num_dofs
-    bs_test = ir.facet_test_table.block_size
+    n_test = 1 if ir.facet_test_table is None else ir.facet_test_table.scalar_num_dofs
+    bs_test = 1 if ir.facet_test_table is None else ir.facet_test_table.block_size
 
     # Constant tables (automatically place overflow tables in __device__ const > 48 KiB)
     scalar_bytes = 4 if scalar_type == "float32" else 8
@@ -267,21 +270,22 @@ def generate_facet_cuda_source(
         _add_table("c_coord_fdphi", ir.facet_coord_table.derivatives)
 
     is_diag = ir.mode in ("diagonal", "block_diagonal")
-    if is_diag:
-        test_needs_val = any(
-            t.test_deriv_axis is None or t.trial_deriv_axis is None for t in ir.diagonal_terms
-        )
-        test_needs_grad = any(
-            t.test_deriv_axis is not None or t.trial_deriv_axis is not None
-            for t in ir.diagonal_terms
-        )
-    else:
-        test_needs_val = any(f.deriv_axis is None for f in ir.fluxes)
-        test_needs_grad = any(f.deriv_axis is not None for f in ir.fluxes)
-    if test_needs_val:
-        _add_table("c_test_fphi", ir.facet_test_table.values)
-    if test_needs_grad:
-        _add_table("c_test_fdphi", ir.facet_test_table.derivatives)
+    if ir.facet_test_table is not None:
+        if is_diag:
+            test_needs_val = any(
+                t.test_deriv_axis is None or t.trial_deriv_axis is None for t in ir.diagonal_terms
+            )
+            test_needs_grad = any(
+                t.test_deriv_axis is not None or t.trial_deriv_axis is not None
+                for t in ir.diagonal_terms
+            )
+        else:
+            test_needs_val = any(f.deriv_axis is None for f in ir.fluxes)
+            test_needs_grad = any(f.deriv_axis is not None for f in ir.fluxes)
+        if test_needs_val:
+            _add_table("c_test_fphi", ir.facet_test_table.values)
+        if test_needs_grad:
+            _add_table("c_test_fdphi", ir.facet_test_table.derivatives)
 
     coeff_spec_map = {ce.coeff_index: ce for ce in ir.coeff_evals}
     for c_idx, c_ftab in ir.facet_coeff_tables:
@@ -311,6 +315,11 @@ def generate_facet_cuda_source(
         params.append(f"const {ctype}* __restrict__ constants")
 
     block = 128
+    smem_red_scalars = 0
+    if is_scalar:
+        helper_src, smem_red_scalars = emit_block_reduce_sum_helper(scalar_type, block)
+        decls.append(helper_src)
+
     param_str = ",\n    ".join(params)
     lines: list[str] = [
         f'extern "C" __global__ void __launch_bounds__({block}, 2)',
@@ -318,25 +327,41 @@ def generate_facet_cuda_source(
         f"    {param_str}",
         ") {",
         "    const int fid = blockIdx.x * blockDim.x + threadIdx.x;",
-        "    if (fid >= num_facets) return;",
-        "    const bool has_y_bc = (y_bc_mask != nullptr);",
-        "    const bool has_x_bc = (x_bc_mask != nullptr);",
     ]
+    if is_scalar:
+        lines.extend(
+            [
+                f"    __shared__ {ctype} s_red[{smem_red_scalars}];",
+                f"    {ctype} facet_acc = {zero};",
+                "    if (fid < num_facets) {",
+                "        const bool has_x_bc = (x_bc_mask != nullptr);",
+            ]
+        )
+        b = "        "
+    else:
+        lines.extend(
+            [
+                "    if (fid >= num_facets) return;",
+                "    const bool has_y_bc = (y_bc_mask != nullptr);",
+                "    const bool has_x_bc = (x_bc_mask != nullptr);",
+            ]
+        )
+        b = "    "
 
     if is_interior:
         lines.extend(
             [
-                "    const int cell_p = facets[4 * fid + 0];",
-                "    const int lf_p = facets[4 * fid + 1];",
-                "    const int cell_m = facets[4 * fid + 2];",
-                "    const int lf_m = facets[4 * fid + 3];",
+                f"{b}const int cell_p = facets[4 * fid + 0];",
+                f"{b}const int lf_p = facets[4 * fid + 1];",
+                f"{b}const int cell_m = facets[4 * fid + 2];",
+                f"{b}const int lf_m = facets[4 * fid + 3];",
             ]
         )
     else:
         lines.extend(
             [
-                "    const int cell_p = facets[2 * fid + 0];",
-                "    const int lf_p = facets[2 * fid + 1];",
+                f"{b}const int cell_p = facets[2 * fid + 0];",
+                f"{b}const int lf_p = facets[2 * fid + 1];",
             ]
         )
 
@@ -347,21 +372,21 @@ def generate_facet_cuda_source(
         sfx = "_m" if side == 1 else ""
         lf_v = "lf_m" if side == 1 else "lf_p"
         for d in range(tdim):
-            lines.append(f"    const {ctype} ref_n{sfx}_{d} = c_ref_normal[{lf_v} * {tdim} + {d}];")
+            lines.append(f"{b}const {ctype} ref_n{sfx}_{d} = c_ref_normal[{lf_v} * {tdim} + {d}];")
     for side in sorted(used_cfj_sides):
         sfx = "_m" if side == 1 else ""
         lf_v = "lf_m" if side == 1 else "lf_p"
         for r in range(tdim):
             for c in range(fdim):
                 lines.append(
-                    f"    const {ctype} cfj{sfx}_{r}_{c} = "
+                    f"{b}const {ctype} cfj{sfx}_{r}_{c} = "
                     f"c_cfj[({lf_v} * {tdim} + {r}) * {fdim} + {c}];"
                 )
 
     # Quadrature loop over facet quadrature points
-    lines.append(f"    for (int q = 0; q < {n_qf}; ++q) {{")
+    lines.append(f"{b}for (int q = 0; q < {n_qf}; ++q) {{")
     if is_interior:
-        lines.append(f"        const int q_m = q_map_minus[fid * {n_qf} + q];")
+        lines.append(f"{b}    const int q_m = q_map_minus[fid * {n_qf} + q];")
 
     # Geometry on '+' side (and '-' side if interior facet references '-' geometry)
     lines.extend(
@@ -372,7 +397,7 @@ def generate_facet_cuda_source(
             lf_var="lf_p",
             q_var="q",
             sfx="",
-            indent="        ",
+            indent=f"{b}    ",
         )
     )
     if is_interior and any(
@@ -389,14 +414,14 @@ def generate_facet_cuda_source(
                 lf_var="lf_m",
                 q_var="q_m",
                 sfx="_m",
-                indent="        ",
+                indent=f"{b}    ",
             )
         )
 
     # Evaluate coefficients on '+' side and (if interior) '-' side
     lines.extend(
         _emit_facet_coeff_eval(
-            ir, scalar_type, side=0, cell_var="cell_p", lf_var="lf_p", q_var="q", indent="        "
+            ir, scalar_type, side=0, cell_var="cell_p", lf_var="lf_p", q_var="q", indent=f"{b}    "
         )
     )
     if is_interior:
@@ -408,7 +433,7 @@ def generate_facet_cuda_source(
                 cell_var="cell_m",
                 lf_var="lf_m",
                 q_var="q_m",
-                indent="        ",
+                indent=f"{b}    ",
             )
         )
 
@@ -418,9 +443,22 @@ def generate_facet_cuda_source(
         plan.scheduled_graph,
         scalar_type,
         q_expr="q",
-        indent="        ",
+        indent=f"{b}    ",
     )
     lines.extend(dag_lines)
+
+    if is_scalar:
+        assert ir.scalar_root is not None
+        lines.append(f"{b}    facet_acc += {expr_map[ir.scalar_root]};")
+        lines.append(f"{b}}}")
+        lines.append("    }")
+        lines.append(f"    const {ctype} blk_sum = cufc_block_reduce_sum(facet_acc, s_red);")
+        lines.append("    if (threadIdx.x == 0) {")
+        lines.append("        atomicAdd(&y[0], blk_sum);")
+        lines.append("    }")
+        lines.append("}")
+        header = "\n\n".join(d for d in decls if d)
+        return f"{header}\n\n" + "\n".join(lines) + "\n", (block, 1, 1), block, DofmapLayout.AOS
 
     # Stage 4 + 5: Integrate & scatter fluxes or diagonal/block-diagonal terms
     is_block_diag = ir.mode == "block_diagonal"

@@ -52,6 +52,84 @@ def emit_constant_array(
     return "\n".join(lines)
 
 
+def emit_block_reduce_sum_helper(
+    scalar_type: ScalarTypeName,
+    block_threads: int,
+) -> tuple[str, int]:
+    """Emit a ``__device__`` block-wide sum reduction helper ``cufc_block_reduce_sum``.
+
+    Returns ``(cuda_source, smem_scalars)`` where ``smem_scalars`` is the required
+    ``__shared__`` array length (in elements of ``scalar_type``) passed as ``s_red``.
+    Uses a fast 2-level warp-shuffle reduction when ``block_threads`` is a multiple of 32
+    and an exact shared-memory binary-tree reduction otherwise (avoiding partial-warp
+    shuffle undefined behavior).
+    """
+    ctype = cpp_scalar_type(scalar_type)
+    zero = format_literal(0.0, scalar_type)
+    if block_threads <= 1:
+        src = "\n".join(
+            [
+                f"static __device__ __forceinline__ {ctype} cufc_block_reduce_sum("
+                f"{ctype} val, {ctype}* s_red) {{",
+                "    (void)s_red;",
+                "    return val;",
+                "}",
+            ]
+        )
+        return src, 1
+
+    if block_threads % 32 == 0:
+        num_warps = block_threads // 32
+        src = "\n".join(
+            [
+                f"static __device__ __forceinline__ {ctype} cufc_block_reduce_sum("
+                f"{ctype} val, {ctype}* s_red) {{",
+                "    const int tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x "
+                "+ threadIdx.x;",
+                "    const int lane = tid & 31;",
+                "    const int warp = tid >> 5;",
+                "    #pragma unroll",
+                "    for (int off = 16; off > 0; off >>= 1) {",
+                "        val += __shfl_down_sync(0xffffffffu, val, off);",
+                "    }",
+                "    if (lane == 0) s_red[warp] = val;",
+                "    __syncthreads();",
+                f"    {ctype} total = {zero};",
+                "    if (warp == 0) {",
+                f"        total = (lane < {num_warps}) ? s_red[lane] : {zero};",
+                "        #pragma unroll",
+                "        for (int off = 16; off > 0; off >>= 1) {",
+                "            total += __shfl_down_sync(0xffffffffu, total, off);",
+                "        }",
+                "    }",
+                "    return total;",
+                "}",
+            ]
+        )
+        return src, num_warps
+
+    init_stride = 1 << ((block_threads - 1).bit_length() - 1)
+    src = "\n".join(
+        [
+            f"static __device__ __forceinline__ {ctype} cufc_block_reduce_sum("
+            f"{ctype} val, {ctype}* s_red) {{",
+            "    const int tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x "
+            "+ threadIdx.x;",
+            "    s_red[tid] = val;",
+            "    __syncthreads();",
+            f"    for (int stride = {init_stride}; stride > 0; stride >>= 1) {{",
+            f"        if (tid < stride && tid + stride < {block_threads}) {{",
+            "            s_red[tid] += s_red[tid + stride];",
+            "        }",
+            "        __syncthreads();",
+            "    }",
+            "    return s_red[0];",
+            "}",
+        ]
+    )
+    return src, block_threads
+
+
 def emit_geometry_computation(
     ir: KernelIR,
     scalar_type: ScalarTypeName,

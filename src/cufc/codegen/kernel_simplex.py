@@ -7,6 +7,7 @@ import numpy as np
 from cufc.codegen.cuda_emitter import (
     ScalarTypeName,
     cpp_scalar_type,
+    emit_block_reduce_sum_helper,
     emit_constant_array,
     emit_geometry_computation,
     emit_scheduled_dag,
@@ -48,29 +49,32 @@ def _emit_constant_tables(
     ):
         decls.append(emit_constant_array("c_coord_dphi", ir.coord_table.derivatives, scalar_type))
 
-    # Test element tables
-    test_needs_val = (
-        any(f.deriv_axis is None for f in ir.fluxes)
-        or any(
-            t.test_deriv_axis is None or t.trial_deriv_axis is None for t in ir.diagonal_terms
-        )
-    )
-    test_needs_grad = (
-        any(f.deriv_axis is not None for f in ir.fluxes)
-        or any(
-            t.test_deriv_axis is not None or t.trial_deriv_axis is not None
-            for t in ir.diagonal_terms
-        )
-    )
-
+    # Test element tables (absent in scalar functional mode)
     emitted_tables: list[tuple[ElementTable, str | None, str | None]] = []
-    test_val_name = "c_test_phi" if test_needs_val else None
-    test_grad_name = "c_test_dphi" if test_needs_grad else None
-    if test_val_name:
-        decls.append(emit_constant_array(test_val_name, ir.test_table.values, scalar_type))
-    if test_grad_name:
-        decls.append(emit_constant_array(test_grad_name, ir.test_table.derivatives, scalar_type))
-    emitted_tables.append((ir.test_table, test_val_name, test_grad_name))
+    if ir.test_table is not None:
+        test_needs_val = (
+            any(f.deriv_axis is None for f in ir.fluxes)
+            or any(
+                t.test_deriv_axis is None or t.trial_deriv_axis is None for t in ir.diagonal_terms
+            )
+        )
+        test_needs_grad = (
+            any(f.deriv_axis is not None for f in ir.fluxes)
+            or any(
+                t.test_deriv_axis is not None or t.trial_deriv_axis is not None
+                for t in ir.diagonal_terms
+            )
+        )
+
+        test_val_name = "c_test_phi" if test_needs_val else None
+        test_grad_name = "c_test_dphi" if test_needs_grad else None
+        if test_val_name:
+            decls.append(emit_constant_array(test_val_name, ir.test_table.values, scalar_type))
+        if test_grad_name:
+            decls.append(
+                emit_constant_array(test_grad_name, ir.test_table.derivatives, scalar_type)
+            )
+        emitted_tables.append((ir.test_table, test_val_name, test_grad_name))
 
     coeff_names: dict[int, tuple[str, str]] = {}
     for ce in ir.coeff_evals:
@@ -136,9 +140,10 @@ def _emit_one_thread_per_cell(
     n_coord = ir.coord_table.scalar_num_dofs
     gdim = ir.gdim
     n_q = ir.quadrature.num_points
-    n_test = ir.test_table.scalar_num_dofs
-    bs_test = ir.test_table.block_size
-    is_dg = ir.test_table.is_discontinuous
+    is_scalar = ir.mode == "scalar"
+    n_test = 1 if ir.test_table is None else ir.test_table.scalar_num_dofs
+    bs_test = 1 if ir.test_table is None else ir.test_table.block_size
+    is_dg = False if ir.test_table is None else ir.test_table.is_discontinuous
 
     threads = threads_override if threads_override is not None else plan.threads_per_block
     min_blocks = min_blocks_override if min_blocks_override is not None else plan.min_blocks_per_sm
@@ -149,10 +154,26 @@ def _emit_one_thread_per_cell(
         f"    {params}",
         ") {",
         "    const int cell = blockIdx.x * blockDim.x + threadIdx.x;",
-        "    if (cell >= num_cells) return;",
-        "    const bool has_y_bc = (y_bc_mask != nullptr);",
-        "    const bool has_x_bc = (x_bc_mask != nullptr);",
     ]
+    if is_scalar:
+        _, smem_red_scalars = emit_block_reduce_sum_helper(scalar_type, threads)
+        lines.extend(
+            [
+                f"    __shared__ {ctype} s_red[{smem_red_scalars}];",
+                f"    {ctype} scalar_acc = {zero};",
+                "    if (cell < num_cells) {",
+            ]
+        )
+        b = "        "
+    else:
+        lines.extend(
+            [
+                "    if (cell >= num_cells) return;",
+                "    const bool has_y_bc = (y_bc_mask != nullptr);",
+                "    const bool has_x_bc = (x_bc_mask != nullptr);",
+            ]
+        )
+        b = "    "
 
     # Stage 1 (G): Coalesced SoA loads of vertex coordinates into registers
     if (
@@ -162,9 +183,9 @@ def _emit_one_thread_per_cell(
         or ir.geometry.needs_spatial_coord
     ):
         for a in range(n_coord):
-            lines.append(f"    const int cv_{a} = coord_dofmap[{a} * num_cells + cell];")
+            lines.append(f"{b}const int cv_{a} = coord_dofmap[{a} * num_cells + cell];")
             for r in range(gdim):
-                lines.append(f"    const {ctype} X_{a}_{r} = coords[cv_{a} * {gdim} + {r}];")
+                lines.append(f"{b}const {ctype} X_{a}_{r} = coords[cv_{a} * {gdim} + {r}];")
 
     # Affine Jacobian is constant across q: compute once per cell (x_phys still varies with q!)
     if ir.geometry.is_affine:
@@ -174,7 +195,7 @@ def _emit_one_thread_per_cell(
                 scalar_type,
                 coord_load_expr="X_{a}_{r}",
                 q_expr="0",
-                indent="    ",
+                indent=b,
                 include_spatial_coord=False,
                 include_jacobian=True,
             )
@@ -187,32 +208,33 @@ def _emit_one_thread_per_cell(
         bs_c = ce.num_components
         for i in range(n_c):
             lines.append(
-                f"    const int cdof_{ci}_{i} = coeff_dofmap_{ci}[{i} * num_cells + cell];"
+                f"{b}const int cdof_{ci}_{i} = coeff_dofmap_{ci}[{i} * num_cells + cell];"
             )
             for comp in range(bs_c):
                 idx_expr = f"cdof_{ci}_{i} * {bs_c} + {comp}" if bs_c > 1 else f"cdof_{ci}_{i}"
-                if ce.is_action_coeff:
+                if ce.is_action_coeff and not is_scalar:
                     lines.append(
-                        f"    const {ctype} u_{ci}_{comp}_{i} = "
+                        f"{b}const {ctype} u_{ci}_{comp}_{i} = "
                         f"(has_x_bc && x_bc_mask[{idx_expr}]) "
                         f"? {zero} : coeff_vec_{ci}[{idx_expr}];"
                     )
                 else:
                     lines.append(
-                        f"    const {ctype} u_{ci}_{comp}_{i} = coeff_vec_{ci}[{idx_expr}];"
+                        f"{b}const {ctype} u_{ci}_{comp}_{i} = coeff_vec_{ci}[{idx_expr}];"
                     )
 
     # Local test accumulators in registers
     is_block_diag = ir.mode == "block_diagonal"
     out_bs = (bs_test * bs_test) if is_block_diag else bs_test
-    for comp in range(out_bs):
-        for i in range(n_test):
-            lines.append(f"    {ctype} y_loc_{comp}_{i} = {zero};")
+    if not is_scalar:
+        for comp in range(out_bs):
+            for i in range(n_test):
+                lines.append(f"{b}{ctype} y_loc_{comp}_{i} = {zero};")
 
     # Quadrature loop
     if n_q <= 4:
-        lines.append("    #pragma unroll")
-    lines.append(f"    for (int q = 0; q < {n_q}; ++q) {{")
+        lines.append(f"{b}#pragma unroll")
+    lines.append(f"{b}for (int q = 0; q < {n_q}; ++q) {{")
 
     if not ir.geometry.is_affine or ir.geometry.needs_spatial_coord:
         lines.extend(
@@ -221,7 +243,7 @@ def _emit_one_thread_per_cell(
                 scalar_type,
                 coord_load_expr="X_{a}_{r}",
                 q_expr="q",
-                indent="        ",
+                indent=f"{b}    ",
                 include_spatial_coord=True,
                 include_jacobian=not ir.geometry.is_affine,
             )
@@ -235,19 +257,19 @@ def _emit_one_thread_per_cell(
         v_tab, g_tab = coeff_table_names[ci]
         if ce.needs_value:
             for comp in range(bs_c):
-                lines.append(f"        {ctype} w{ci}_val_{comp} = {zero};")
+                lines.append(f"{b}    {ctype} w{ci}_val_{comp} = {zero};")
                 for i in range(n_c):
                     lines.append(
-                        f"        w{ci}_val_{comp} = fma({v_tab}[q * {n_c} + {i}], "
+                        f"{b}    w{ci}_val_{comp} = fma({v_tab}[q * {n_c} + {i}], "
                         f"u_{ci}_{comp}_{i}, w{ci}_val_{comp});"
                     )
         if ce.needs_grad:
             for comp in range(bs_c):
                 for ax in range(ir.tdim):
-                    lines.append(f"        {ctype} w{ci}_grad_{comp}_{ax} = {zero};")
+                    lines.append(f"{b}    {ctype} w{ci}_grad_{comp}_{ax} = {zero};")
                     for i in range(n_c):
                         lines.append(
-                            f"        w{ci}_grad_{comp}_{ax} = fma("
+                            f"{b}    w{ci}_grad_{comp}_{ax} = fma("
                             f"{g_tab}[({ax} * {n_q} + q) * {n_c} + {i}], "
                             f"u_{ci}_{comp}_{i}, w{ci}_grad_{comp}_{ax});"
                         )
@@ -258,9 +280,21 @@ def _emit_one_thread_per_cell(
         plan.scheduled_graph,
         scalar_type,
         q_expr="q",
-        indent="        ",
+        indent=f"{b}    ",
     )
     lines.extend(dag_lines)
+
+    if is_scalar:
+        assert ir.scalar_root is not None
+        lines.append(f"{b}    scalar_acc += {expr_map[ir.scalar_root]};")
+        lines.append(f"{b}}}")
+        lines.append("    }")
+        lines.append(f"    const {ctype} blk_sum = cufc_block_reduce_sum(scalar_acc, s_red);")
+        lines.append("    if (threadIdx.x == 0) {")
+        lines.append("        atomicAdd(&y[0], blk_sum);")
+        lines.append("    }")
+        lines.append("}")
+        return "\n".join(lines)
 
     # Stage 4 (B^T): Integrate into local test accumulators
     if ir.mode in ("diagonal", "block_diagonal"):
@@ -279,7 +313,7 @@ def _emit_one_thread_per_cell(
                     else f"c_test_dphi[({term.trial_deriv_axis} * {n_q} + q) * {n_test} + {i}]"
                 )
                 lines.append(
-                    f"        y_loc_{comp}_{i} = fma({w_expr}, ({ba} * {bb}), y_loc_{comp}_{i});"
+                    f"{b}    y_loc_{comp}_{i} = fma({w_expr}, ({ba} * {bb}), y_loc_{comp}_{i});"
                 )
     else:
         for flux in ir.fluxes:
@@ -292,14 +326,14 @@ def _emit_one_thread_per_cell(
                     else f"c_test_dphi[({flux.deriv_axis} * {n_q} + q) * {n_test} + {i}]"
                 )
                 lines.append(
-                    f"        y_loc_{comp}_{i} = fma({f_expr}, {b_expr}, y_loc_{comp}_{i});"
+                    f"{b}    y_loc_{comp}_{i} = fma({f_expr}, {b_expr}, y_loc_{comp}_{i});"
                 )
 
-    lines.append("    }")
+    lines.append(f"{b}}}")
 
     # Stage 5 (G^T): Scatter back to global y with BC masking
     for i in range(n_test):
-        lines.append(f"    const int tdof_{i} = test_dofmap[{i} * num_cells + cell];")
+        lines.append(f"{b}const int tdof_{i} = test_dofmap[{i} * num_cells + cell];")
         for comp in range(out_bs):
             if is_block_diag:
                 row_c = comp // bs_test
@@ -317,7 +351,7 @@ def _emit_one_thread_per_cell(
                 if is_dg
                 else f"atomicAdd(&y[{y_idx}], y_loc_{comp}_{i});"
             )
-            lines.append(f"    if (!({bc_cond})) {{ {write_stmt} }}")
+            lines.append(f"{b}if (!({bc_cond})) {{ {write_stmt} }}")
 
     lines.append("}")
     return "\n".join(lines)
@@ -344,9 +378,10 @@ def _emit_cooperative_cell_kernel(
     n_coord = ir.coord_table.scalar_num_dofs
     gdim = ir.gdim
     n_q = ir.quadrature.num_points
-    n_test = ir.test_table.scalar_num_dofs
-    bs_test = ir.test_table.block_size
-    is_dg = ir.test_table.is_discontinuous
+    is_scalar = ir.mode == "scalar"
+    n_test = 1 if ir.test_table is None else ir.test_table.scalar_num_dofs
+    bs_test = 1 if ir.test_table is None else ir.test_table.block_size
+    is_dg = False if ir.test_table is None else ir.test_table.is_discontinuous
 
     # Determine threads per cell and cells per block for this cooperative kernel.
     if plan.strategy == ExecutionStrategy.WARP_PER_CELL:
@@ -372,7 +407,13 @@ def _emit_cooperative_cell_kernel(
         or ir.geometry.needs_spatial_coord
     )
     n_outputs = (
-        len(ir.diagonal_terms) if ir.mode in ("diagonal", "block_diagonal") else len(ir.fluxes)
+        0
+        if is_scalar
+        else (
+            len(ir.diagonal_terms)
+            if ir.mode in ("diagonal", "block_diagonal")
+            else len(ir.fluxes)
+        )
     )
 
     # Compute exact per-cell shared memory offsets (in units of Scalar)
@@ -387,7 +428,8 @@ def _emit_cooperative_cell_kernel(
         offset += ce.table.scalar_num_dofs * ce.num_components
 
     out_off = offset
-    offset += n_q * max(1, n_outputs)
+    if not is_scalar:
+        offset += n_q * max(1, n_outputs)
     # Pad per-cell shared stride to odd number of elements if needed for clean alignment
     cell_smem_scalars = offset + (1 if offset % 2 == 1 and scalar_type == "float32" else 0)
     total_smem_scalars = max(1, cpb * cell_smem_scalars)
@@ -403,6 +445,10 @@ def _emit_cooperative_cell_kernel(
         ") {",
         f"    __shared__ {ctype} smem[{total_smem_scalars}];",
     ]
+    if is_scalar:
+        _, smem_red_scalars = emit_block_reduce_sum_helper(scalar_type, threads_per_block)
+        lines.append(f"    __shared__ {ctype} s_red[{smem_red_scalars}];")
+        lines.append(f"    {ctype} scalar_acc = {zero};")
 
     if cpb > 1:
         lines.extend(
@@ -467,7 +513,8 @@ def _emit_cooperative_cell_kernel(
     lines.append(f"    {sync_stmt}")
 
     # Affine Jacobian is constant across q: compute once per thread (x_phys still varies with q!)
-    lines.append(f"    {ctype}* s_out = s_cell + {out_off};")
+    if not is_scalar:
+        lines.append(f"    {ctype}* s_out = s_cell + {out_off};")
     lines.append("    if (active) {")
     if ir.geometry.is_affine:
         lines.extend(
@@ -525,6 +572,29 @@ def _emit_cooperative_cell_kernel(
                         f"s_u{ci}[{u_idx}], w{ci}_grad_{comp}_{ax});"
                     )
                     lines.append("            }")
+
+    if is_scalar:
+        assert ir.scalar_root is not None
+        dag_lines, expr_map = emit_scheduled_dag(
+            ir.qpoint_graph,
+            plan.scheduled_graph,
+            scalar_type,
+            q_expr="q",
+            indent="            ",
+        )
+        lines.extend(dag_lines)
+        lines.append(f"            scalar_acc += {expr_map[ir.scalar_root]};")
+        lines.append("        }")
+        lines.append("    }")
+        lines.append(f"    const {ctype} blk_sum = cufc_block_reduce_sum(scalar_acc, s_red);")
+        if cpb > 1:
+            lines.append("    if (threadIdx.x == 0 && threadIdx.y == 0) {")
+        else:
+            lines.append("    if (threadIdx.x == 0) {")
+        lines.append("        atomicAdd(&y[0], blk_sum);")
+        lines.append("    }")
+        lines.append("}")
+        return "\n".join(lines)
 
     # Sink each Stage D output into __shared__ as soon as its root node is computed
     # so ptxas can immediately free output registers on large multi-component DAGs.
@@ -662,11 +732,16 @@ def generate_simplex_cuda_source(
             actual_cpb = cpb
         else:
             n_q = ir.quadrature.num_points
-            n_test = ir.test_table.scalar_num_dofs
+            n_test = 1 if ir.test_table is None else ir.test_table.scalar_num_dofs
             tpc = min(256, max(32, ((max(n_q, n_test) + 31) // 32) * 32))
             actual_block = (tpc, 1, 1)
             actual_cpb = 1
         actual_layout = DofmapLayout.AOS
+
+    if ir.mode == "scalar":
+        threads_total = actual_block[0] * actual_block[1] * actual_block[2]
+        helper_src, _ = emit_block_reduce_sum_helper(scalar_type, threads_total)
+        header = f"{header}\n\n{helper_src}" if header else helper_src
 
     source = f"{header}\n\n{body}\n" if header else f"{body}\n"
     return source, actual_block, actual_cpb, actual_layout

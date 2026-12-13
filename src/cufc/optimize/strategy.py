@@ -124,8 +124,9 @@ def _score_direct_strategies(
     max_smem_blk = device_info.max_shared_memory_per_block if device_info is not None else 49152
 
     n_q = kernel_ir.quadrature.num_points
-    n_dofs = kernel_ir.test_table.scalar_num_dofs
-    bs_test = kernel_ir.test_table.block_size
+    is_scalar = kernel_ir.mode == "scalar"
+    n_dofs = 1 if kernel_ir.test_table is None else kernel_ir.test_table.scalar_num_dofs
+    bs_test = 1 if kernel_ir.test_table is None else kernel_ir.test_table.block_size
     out_bs = (bs_test * bs_test) if kernel_ir.mode == "block_diagonal" else bs_test
     n_coord = kernel_ir.coord_table.scalar_num_dofs
     gdim = kernel_ir.gdim
@@ -135,11 +136,12 @@ def _score_direct_strategies(
         or kernel_ir.geometry.needs_jacobian_det
         or kernel_ir.geometry.needs_spatial_coord
     )
-    n_outputs = (
-        len(kernel_ir.diagonal_terms)
-        if kernel_ir.mode in ("diagonal", "block_diagonal")
-        else len(kernel_ir.fluxes)
-    )
+    if is_scalar:
+        n_outputs = 1
+    elif kernel_ir.mode in ("diagonal", "block_diagonal"):
+        n_outputs = len(kernel_ir.diagonal_terms)
+    else:
+        n_outputs = len(kernel_ir.fluxes)
 
     dag_sched_1tpc = schedule_graph(
         kernel_ir.qpoint_graph,
@@ -156,12 +158,13 @@ def _score_direct_strategies(
         baseline_regs_32bit=20,
     )
 
+    smem_1tpc = (128 // 32) * scalar_bytes if is_scalar else 0
     cand_1tpc = (
         ExecutionStrategy.ONE_THREAD_PER_CELL,
         DofmapLayout.SOA,
         (128, 1, 1),
         128,
-        0,
+        smem_1tpc,
         18,
         dag_sched_1tpc,
     )
@@ -173,7 +176,7 @@ def _score_direct_strategies(
     )
     coord_sc = (n_coord * gdim) if needs_coords else 0
     coeff_sc = sum(ce.table.scalar_num_dofs * ce.num_components for ce in kernel_ir.coeff_evals)
-    out_sc = n_q * max(1, n_outputs)
+    out_sc = 0 if is_scalar else (n_q * max(1, n_outputs))
     cell_sc = coord_sc + coeff_sc + out_sc
     if cell_sc % 2 == 1 and scalar_bits == 32:
         cell_sc += 1
@@ -185,7 +188,7 @@ def _score_direct_strategies(
         cpb //= 2
     if cpb * tpc_opt < 32:
         cpb = max(cpb, 32 // tpc_opt)
-    sw_smem = cpb * smem_per_cell
+    sw_smem = cpb * smem_per_cell + (((tpc_opt * cpb) // 32) * scalar_bytes if is_scalar else 0)
     cand_subwarp = (
         ExecutionStrategy.WARP_PER_CELL,
         DofmapLayout.AOS,
@@ -197,7 +200,9 @@ def _score_direct_strategies(
     )
 
     blk_threads = min(256, max(32, ((max(n_q, n_dofs) + 31) // 32) * 32))
-    blk_smem = max(1, coord_sc + coeff_sc + out_sc) * scalar_bytes
+    blk_smem = max(1, coord_sc + coeff_sc + out_sc) * scalar_bytes + (
+        (blk_threads // 32) * scalar_bytes if is_scalar else 0
+    )
     cand_block = (
         ExecutionStrategy.BLOCK_PER_CELL_SIMPLEX,
         DofmapLayout.AOS,
@@ -208,14 +213,14 @@ def _score_direct_strategies(
         dag_sched_coop,
     )
 
-    # Candidate A: ONE_THREAD_PER_CELL (100% active warp lanes, zero shared memory, zero syncs)
+    # Candidate A: ONE_THREAD_PER_CELL (100% active warp lanes, zero/tiny shared memory)
     coord_regs = (n_coord * gdim) if needs_coords else 0
     coeff_regs = sum(ce.table.scalar_num_dofs * ce.num_components for ce in kernel_ir.coeff_evals)
-    y_acc_regs = n_dofs * out_bs
+    y_acc_regs = 1 if is_scalar else (n_dofs * out_bs)
     est_regs_1tpc = 16 + rps * (
         coord_regs + coeff_regs + y_acc_regs + dag_sched_1tpc.peak_live_scalars
     )
-    occ_1tpc = _estimate_occupancy(est_regs_1tpc, 128, 0, device_info)
+    occ_1tpc = _estimate_occupancy(est_regs_1tpc, 128, smem_1tpc, device_info)
     spill_penalty_1tpc = (
         1.0 / (1.0 + 0.1 * (est_regs_1tpc - 224)) if est_regs_1tpc > 224 else 1.0
     )
@@ -256,24 +261,42 @@ def _build_and_score_sumfact_candidate(
     int,
 ]:
     """Build and score the tensor-product sum-factorization candidate for ``kernel_ir``."""
-    test_tp = kernel_ir.test_table.tensor_product
-    assert test_tp is not None
+    is_scalar = kernel_ir.mode == "scalar"
+    coord_tp = kernel_ir.coord_table.tensor_product
+    test_tp = kernel_ir.test_table.tensor_product if kernel_ir.test_table is not None else None
     scalar_bytes = scalar_bits // 8
     rps = 2 if scalar_bits == 64 else 1
     max_smem_blk = device_info.max_shared_memory_per_block if device_info is not None else 49152
 
-    dim = test_tp.dim
-    q1 = test_tp.num_q1d[0]
-    p1 = test_tp.num_dofs_1d[0]
+    if is_scalar:
+        assert coord_tp is not None
+        dim = coord_tp.dim
+        q1 = coord_tp.num_q1d[0]
+        p1 = max(
+            (
+                ce.table.tensor_product.num_dofs_1d[0]
+                for ce in kernel_ir.coeff_evals
+                if ce.table.tensor_product is not None
+            ),
+            default=1,
+        )
+        bs_test = 1
+        out_bs = 1
+        n_outputs = 1
+    else:
+        assert kernel_ir.test_table is not None and test_tp is not None
+        dim = test_tp.dim
+        q1 = test_tp.num_q1d[0]
+        p1 = test_tp.num_dofs_1d[0]
+        bs_test = kernel_ir.test_table.block_size
+        out_bs = (bs_test * bs_test) if kernel_ir.mode == "block_diagonal" else bs_test
+        n_outputs = (
+            len(kernel_ir.diagonal_terms)
+            if kernel_ir.mode in ("diagonal", "block_diagonal")
+            else len(kernel_ir.fluxes)
+        )
     m1 = max(q1, p1)
     pad_m1 = _padded_stride(m1)
-    bs_test = kernel_ir.test_table.block_size
-    out_bs = (bs_test * bs_test) if kernel_ir.mode == "block_diagonal" else bs_test
-    n_outputs = (
-        len(kernel_ir.diagonal_terms)
-        if kernel_ir.mode in ("diagonal", "block_diagonal")
-        else len(kernel_ir.fluxes)
-    )
     needs_coords = (
         kernel_ir.geometry.needs_jacobian
         or kernel_ir.geometry.needs_jacobian_inv
@@ -400,7 +423,7 @@ def _select_simplex_strategy(
 
     # High-order cells exceeding a single warp always use block-per-cell
     n_q = kernel_ir.quadrature.num_points
-    n_dofs = kernel_ir.test_table.scalar_num_dofs
+    n_dofs = 1 if kernel_ir.test_table is None else kernel_ir.test_table.scalar_num_dofs
     if max(n_q, n_dofs) > 32:
         return cand_block
 
@@ -427,14 +450,23 @@ def select_launch_plan(
         device_info.max_threads_per_multiprocessor if device_info is not None else 1536
     )
 
-    test_tp = kernel_ir.test_table.tensor_product
+    is_scalar = kernel_ir.mode == "scalar"
+    coord_tp = kernel_ir.coord_table.tensor_product
+    test_tp = kernel_ir.test_table.tensor_product if kernel_ir.test_table is not None else None
     all_coeffs_tp = all(ce.table.tensor_product is not None for ce in kernel_ir.coeff_evals)
-    can_sumfact = (test_tp is not None) and all_coeffs_tp
+    if is_scalar:
+        can_sumfact = (
+            bool(kernel_ir.coeff_evals)
+            and coord_tp is not None
+            and coord_tp.dim in (2, 3)
+            and all_coeffs_tp
+        )
+    else:
+        can_sumfact = (test_tp is not None) and all_coeffs_tp
 
     use_collocated = bool(
         can_sumfact
-        and test_tp is not None
-        and test_tp.is_collocated_identity
+        and (is_scalar or (test_tp is not None and test_tp.is_collocated_identity))
         and all(
             ce.table.tensor_product is not None and ce.table.tensor_product.is_collocated_identity
             for ce in kernel_ir.coeff_evals
@@ -442,10 +474,10 @@ def select_launch_plan(
     )
 
     if strategy_override in _SUMFACT_STRATEGIES:
-        if not (can_sumfact and test_tp is not None):
+        if not can_sumfact:
             raise ValueError(
                 f"Cannot use strategy {strategy_override.value!r} on non-tensor-product "
-                f"cell {kernel_ir.cell_type.name!r}."
+                f"or zero-coefficient scalar form (cell={kernel_ir.cell_type.name!r})."
             )
         cand_sf, _, pad_stride = _build_and_score_sumfact_candidate(
             kernel_ir,
@@ -464,7 +496,7 @@ def select_launch_plan(
             baseline_regs,
             scheduled,
         ) = cand_sf
-    elif can_sumfact and test_tp is not None and strategy_override is None:
+    elif can_sumfact and strategy_override is None:
         cand_sf, score_sf, pad_sf = _build_and_score_sumfact_candidate(
             kernel_ir,
             scalar_bits=scalar_bits,
@@ -473,7 +505,7 @@ def select_launch_plan(
             use_collocated=use_collocated,
         )
         n_q = kernel_ir.quadrature.num_points
-        n_dofs = kernel_ir.test_table.scalar_num_dofs
+        n_dofs = 1 if kernel_ir.test_table is None else kernel_ir.test_table.scalar_num_dofs
         if max(n_q, n_dofs) <= 32:
             # Compare sum-factorization against direct 1-thread/cell and sub-warp strategies
             # so low-order tensor-product elements (e.g., Q1) avoid unnecessary __syncthreads()

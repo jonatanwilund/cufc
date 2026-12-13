@@ -93,7 +93,7 @@ class KernelIR:
     tdim: int
     gdim: int
     quadrature: QuadratureRule
-    test_table: ElementTable
+    test_table: ElementTable | None
     coord_table: ElementTable
     coeff_evals: tuple[CoeffEvalSpec, ...]
     num_constants: int
@@ -103,6 +103,7 @@ class KernelIR:
     diagonal_terms: tuple[DiagonalTermSpec, ...]
     flops_per_cell: int
     min_bytes_per_cell: int
+    scalar_root: int | None = None
     facet_quadrature: FacetQuadratureRule | None = None
     facet_test_table: FacetElementTable | None = None
     facet_coord_table: FacetElementTable | None = None
@@ -111,6 +112,8 @@ class KernelIR:
     @property
     def output_roots(self) -> tuple[int, ...]:
         """Root node IDs inside ``qpoint_graph`` that must be computed per quadrature point."""
+        if self.mode == "scalar":
+            return (self.scalar_root,) if self.scalar_root is not None else ()
         if self.mode in ("diagonal", "block_diagonal"):
             return tuple(t.node_id for t in self.diagonal_terms)
         return tuple(f.node_id for f in self.fluxes)
@@ -209,8 +212,11 @@ def lower_integral_to_ir(
         integral.quadrature_degree,
         integral.quadrature_rule,
     )
-    test_arg = form_spec.arguments[0]
-    test_table = tabulate_element(test_arg.ufl_element(), quad)
+    is_scalar = form_spec.mode == "scalar"
+    test_table: ElementTable | None = None
+    if not is_scalar:
+        test_arg = form_spec.arguments[0]
+        test_table = tabulate_element(test_arg.ufl_element(), quad)
     coord_table = tabulate_element(form_spec.coordinate_element, quad)
 
     facet_quad: FacetQuadratureRule | None = None
@@ -222,19 +228,28 @@ def lower_integral_to_ir(
             integral.quadrature_degree,
             integral.quadrature_rule,
         )
-        facet_test_table = tabulate_element_on_facets(test_arg.ufl_element(), facet_quad)
+        if not is_scalar:
+            facet_test_table = tabulate_element_on_facets(
+                form_spec.arguments[0].ufl_element(), facet_quad
+            )
         facet_coord_table = tabulate_element_on_facets(form_spec.coordinate_element, facet_quad)
 
     raw_graph, root_id = build_scalar_graph(integral.integrand, form_spec)
 
-    if form_spec.mode in ("diagonal", "block_diagonal"):
+    scalar_root: int | None = None
+    if is_scalar:
+        qpoint_graph, (scalar_root,) = prune_graph(raw_graph, (root_id,))
+        fluxes: tuple[TestFluxSpec, ...] = ()
+        diagonal_terms: tuple[DiagonalTermSpec, ...] = ()
+    elif form_spec.mode in ("diagonal", "block_diagonal"):
+        assert test_table is not None
         qpoint_graph, diagonal_terms = extract_diagonal_terms(
             raw_graph,
             root_id,
             block_diagonal=(form_spec.mode == "block_diagonal"),
             block_size=test_table.block_size,
         )
-        fluxes: tuple[TestFluxSpec, ...] = ()
+        fluxes = ()
     else:
         qpoint_graph, fluxes = _extract_test_fluxes(raw_graph, root_id)
         diagonal_terms = ()
@@ -317,9 +332,13 @@ def lower_integral_to_ir(
     geom_flops = _estimate_geometry_flops(geometry, coord_table, n_q)
     d_flops = n_q * estimate_graph_flops(qpoint_graph)
 
-    if form_spec.mode in ("diagonal", "block_diagonal"):
+    if is_scalar:
+        bt_flops = n_q
+    elif form_spec.mode in ("diagonal", "block_diagonal"):
+        assert test_table is not None
         bt_flops = 3 * n_q * test_table.scalar_num_dofs * len(diagonal_terms)
     else:
+        assert test_table is not None
         test_needs_val = any(f.deriv_axis is None for f in fluxes)
         test_needs_grad = any(f.deriv_axis is not None for f in fluxes)
         bt_flops = test_table.block_size * _estimate_eval_flops(
@@ -330,10 +349,10 @@ def lower_integral_to_ir(
 
     # Analytical minimum global memory bytes per cell (read x + coeffs + coords + dofmap, write y)
     # Using 4-byte int32 dofmap entries and `scalar_bytes` per scalar DOF.
-    dofmap_bytes = 4 * test_table.scalar_num_dofs
+    dofmap_bytes = 0 if test_table is None else (4 * test_table.scalar_num_dofs)
     coord_bytes = scalar_bytes * form_spec.geometric_dimension * coord_table.scalar_num_dofs
     coeff_bytes = sum(scalar_bytes * ce.table.num_dofs for ce in coeff_evals)
-    out_bytes = scalar_bytes * test_table.num_dofs
+    out_bytes = 0 if test_table is None else (scalar_bytes * test_table.num_dofs)
     min_bytes_per_cell = dofmap_bytes + coord_bytes + coeff_bytes + out_bytes
 
     type_tag = (
@@ -341,8 +360,9 @@ def lower_integral_to_ir(
         if integral.integral_type == "cell"
         else f"_{integral.integral_type}"
     )
+    deg_tag = f"q{quad.degree}" if test_table is None else f"p{test_table.degree}"
     kernel_name = (
-        name or f"cufc_{form_spec.mode}{type_tag}_{form_spec.cell_name}_p{test_table.degree}"
+        name or f"cufc_{form_spec.mode}{type_tag}_{form_spec.cell_name}_{deg_tag}"
     )
 
     return KernelIR(
@@ -363,6 +383,7 @@ def lower_integral_to_ir(
         diagonal_terms=diagonal_terms,
         flops_per_cell=flops_per_cell,
         min_bytes_per_cell=min_bytes_per_cell,
+        scalar_root=scalar_root,
         facet_quadrature=facet_quad,
         facet_test_table=facet_test_table,
         facet_coord_table=facet_coord_table,

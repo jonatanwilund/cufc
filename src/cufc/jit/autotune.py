@@ -98,8 +98,8 @@ def _compute_tune_key(
             "integral_type": ir.integral_type,
             "mode": ir.mode,
             "cell_type": ir.cell_type.name,
-            "degree": ir.test_table.degree,
-            "block_size": ir.test_table.block_size,
+            "degree": 0 if ir.test_table is None else ir.test_table.degree,
+            "block_size": 1 if ir.test_table is None else ir.test_table.block_size,
             "q_deg": ir.quadrature.degree,
             "q_rule": ir.quadrature.rule_name,
             "graph": [(int(n.op), n.args, n.value, repr(n.meta)) for n in ir.qpoint_graph.nodes],
@@ -144,7 +144,7 @@ def _generate_candidate_configs(
 
     candidates: list[TuneConfig] = []
     n_q = ir.quadrature.num_points
-    n_dofs = ir.test_table.scalar_num_dofs
+    n_dofs = 1 if ir.test_table is None else ir.test_table.scalar_num_dofs
 
     if sf is not None:
         # 1. Sum-factorization candidates (BLOCK_3D_SUMFACT or BLOCK_2D_ZSWEEP_SUMFACT)

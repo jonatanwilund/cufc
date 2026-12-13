@@ -40,7 +40,7 @@ class SumFactPlan:
     p1d_test: int  # 1D test DOFs per axis
     m1d: int  # max(q1d, p1d_test, all coeff p1d)
     pad_m1d: int  # bank-conflict-padded inner stride (odd when m1d > 1)
-    test_tp: TensorProductTable
+    test_tp: TensorProductTable | None
     coord_tp: TensorProductTable
     coeff_plans: tuple[CoeffSumFactPlan, ...]
     test_needs_val: bool
@@ -60,26 +60,35 @@ def _pad_odd(n: int) -> int:
 
 def can_use_sum_factorization(ir: KernelIR) -> bool:
     """Return True if ``ir`` admits two-way tensor-product sum factorization on GPU."""
-    test_tp = ir.test_table.tensor_product
     coord_tp = ir.coord_table.tensor_product
-    if test_tp is None or coord_tp is None:
+    if coord_tp is None or coord_tp.dim not in (2, 3):
         return False
-    if test_tp.dim not in (2, 3):
+    if len(set(coord_tp.num_dofs_1d)) != 1 or len(set(coord_tp.num_q1d)) != 1:
         return False
-    # 3D hex block_diagonal with large block size (e.g. b >= 4) allocates up to 3*b^2 3D slabs;
-    # fall back to the shared-memory-light cooperative simplex emitter in that regime.
-    if ir.mode == "block_diagonal" and test_tp.dim == 3 and ir.test_table.block_size > 3:
-        return False
-    # Require isotropic 1D quadrature count across axes
-    if len(set(test_tp.num_q1d)) != 1 or len(set(test_tp.num_dofs_1d)) != 1:
-        return False
-    if len(set(coord_tp.num_dofs_1d)) != 1:
-        return False
+
+    if ir.mode == "scalar":
+        # Zero-coefficient scalar forms have no B*u contraction: direct 1TPC is strictly faster.
+        if not ir.coeff_evals:
+            return False
+    else:
+        if ir.test_table is None:
+            return False
+        test_tp = ir.test_table.tensor_product
+        if test_tp is None or test_tp.dim not in (2, 3):
+            return False
+        # 3D hex block_diagonal with large block size (e.g. b >= 4) allocates up to 3*b^2 3D slabs;
+        # fall back to the shared-memory-light cooperative simplex emitter in that regime.
+        if ir.mode == "block_diagonal" and test_tp.dim == 3 and ir.test_table.block_size > 3:
+            return False
+        # Require isotropic 1D quadrature count across axes
+        if len(set(test_tp.num_q1d)) != 1 or len(set(test_tp.num_dofs_1d)) != 1:
+            return False
+
     for ce in ir.coeff_evals:
         ctp = ce.table.tensor_product
         if ctp is None:
             return False
-        if len(set(ctp.num_dofs_1d)) != 1:
+        if len(set(ctp.num_dofs_1d)) != 1 or len(set(ctp.num_q1d)) != 1:
             return False
     return True
 
@@ -89,13 +98,19 @@ def plan_sum_factorization(ir: KernelIR) -> SumFactPlan | None:
     if not can_use_sum_factorization(ir):
         return None
 
-    test_tp = ir.test_table.tensor_product
     coord_tp = ir.coord_table.tensor_product
-    assert test_tp is not None and coord_tp is not None
+    assert coord_tp is not None
+    test_tp = ir.test_table.tensor_product if ir.test_table is not None else None
 
-    dim = test_tp.dim
-    q1d = test_tp.num_q1d[0]
-    p1d_test = test_tp.num_dofs_1d[0]
+    if ir.mode == "scalar":
+        dim = coord_tp.dim
+        q1d = coord_tp.num_q1d[0]
+        p1d_test = 1
+    else:
+        assert test_tp is not None
+        dim = test_tp.dim
+        q1d = test_tp.num_q1d[0]
+        p1d_test = test_tp.num_dofs_1d[0]
 
     coeff_plans: list[CoeffSumFactPlan] = []
     max_p1d = p1d_test
@@ -119,7 +134,12 @@ def plan_sum_factorization(ir: KernelIR) -> SumFactPlan | None:
     pad_m1d = _pad_odd(m1d)
 
     is_diag = ir.mode in ("diagonal", "block_diagonal")
-    if is_diag:
+    if ir.mode == "scalar":
+        test_needs_val = False
+        test_needs_grad = False
+        test_collocated = False
+    elif is_diag:
+        assert test_tp is not None
         test_needs_val = any(
             t.test_deriv_axis is None or t.trial_deriv_axis is None for t in ir.diagonal_terms
         )
@@ -127,9 +147,12 @@ def plan_sum_factorization(ir: KernelIR) -> SumFactPlan | None:
             t.test_deriv_axis is not None or t.trial_deriv_axis is not None
             for t in ir.diagonal_terms
         )
+        test_collocated = test_tp.is_collocated_identity
     else:
+        assert test_tp is not None
         test_needs_val = any(f.deriv_axis is None for f in ir.fluxes)
         test_needs_grad = any(f.deriv_axis is not None for f in ir.fluxes)
+        test_collocated = test_tp.is_collocated_identity
 
     return SumFactPlan(
         dim=dim,
@@ -142,7 +165,7 @@ def plan_sum_factorization(ir: KernelIR) -> SumFactPlan | None:
         coeff_plans=tuple(coeff_plans),
         test_needs_val=test_needs_val,
         test_needs_grad=test_needs_grad,
-        test_is_collocated_identity=test_tp.is_collocated_identity,
+        test_is_collocated_identity=test_collocated,
         is_diagonal=is_diag,
     )
 

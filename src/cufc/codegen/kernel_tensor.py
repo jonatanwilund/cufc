@@ -8,6 +8,7 @@ import numpy.typing as npt
 from cufc.codegen.cuda_emitter import (
     ScalarTypeName,
     cpp_scalar_type,
+    emit_block_reduce_sum_helper,
     emit_constant_array,
     emit_scheduled_dag,
     format_literal,
@@ -80,27 +81,26 @@ def _emit_1d_tables(
             coord_perm_name = "c_coord_perm"
             decls.append(_emit_int_constant_array(coord_perm_name, sf.coord_tp.dof_permutation))
 
-    # Test 1D tables (isotropic across axes on quad/hex)
-    decls.append(emit_constant_array("c_test_B", sf.test_tp.basis_1d[0], scalar_type))
-    decls.append(emit_constant_array("c_test_D", sf.test_tp.deriv_1d[0], scalar_type))
-    if sf.is_diagonal:
-        bb, bd, dd = build_diagonal_1d_tables(sf.test_tp)
-        decls.append(emit_constant_array("c_test_BB", bb[0], scalar_type))
-        decls.append(emit_constant_array("c_test_BD", bd[0], scalar_type))
-        decls.append(emit_constant_array("c_test_DD", dd[0], scalar_type))
-
+    # Test 1D tables (isotropic across axes on quad/hex; absent in scalar mode)
     test_perm_name: str | None = None
-    if sf.test_tp.dof_permutation is not None:
-        test_perm_name = "c_test_perm"
-        decls.append(_emit_int_constant_array(test_perm_name, sf.test_tp.dof_permutation))
-
-    # Deduplicate coefficient 1D tables against test tables (and prior coefficients)
-    emitted: list[tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], str, str]] = [
-        (sf.test_tp.basis_1d[0], sf.test_tp.deriv_1d[0], "c_test_B", "c_test_D")
-    ]
+    emitted: list[tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], str, str]] = []
     emitted_perms: list[tuple[npt.NDArray[np.int32], str]] = []
-    if sf.test_tp.dof_permutation is not None and test_perm_name is not None:
-        emitted_perms.append((sf.test_tp.dof_permutation, test_perm_name))
+    if sf.test_tp is not None:
+        decls.append(emit_constant_array("c_test_B", sf.test_tp.basis_1d[0], scalar_type))
+        decls.append(emit_constant_array("c_test_D", sf.test_tp.deriv_1d[0], scalar_type))
+        if sf.is_diagonal:
+            bb, bd, dd = build_diagonal_1d_tables(sf.test_tp)
+            decls.append(emit_constant_array("c_test_BB", bb[0], scalar_type))
+            decls.append(emit_constant_array("c_test_BD", bd[0], scalar_type))
+            decls.append(emit_constant_array("c_test_DD", dd[0], scalar_type))
+
+        if sf.test_tp.dof_permutation is not None:
+            test_perm_name = "c_test_perm"
+            decls.append(_emit_int_constant_array(test_perm_name, sf.test_tp.dof_permutation))
+
+        emitted.append((sf.test_tp.basis_1d[0], sf.test_tp.deriv_1d[0], "c_test_B", "c_test_D"))
+        if sf.test_tp.dof_permutation is not None and test_perm_name is not None:
+            emitted_perms.append((sf.test_tp.dof_permutation, test_perm_name))
 
     coeff_map: dict[int, tuple[str, str, str | None]] = {}
     for cp in sf.coeff_plans:
@@ -324,8 +324,9 @@ def _emit_2d_quad_kernel(
     Pt = sf.p1d_test
     Pc = sf.coord_tp.num_dofs_1d[0]
     gdim = ir.gdim
-    bs_test = ir.test_table.block_size
-    is_dg = ir.test_table.is_discontinuous
+    is_scalar = ir.mode == "scalar"
+    bs_test = 1 if ir.test_table is None else ir.test_table.block_size
+    is_dg = False if ir.test_table is None else ir.test_table.is_discontinuous
 
     needs_geom = _needs_geometry(ir)
     coord_scalars = (Pc * Pc * gdim) if needs_geom else 0
@@ -507,6 +508,16 @@ def _emit_2d_quad_kernel(
     for k, rid in enumerate(roots):
         lines.append(f"        out_q_{k} = {expr_map[rid]};")
     lines.append("    }")
+
+    if is_scalar:
+        _, smem_red_scalars = emit_block_reduce_sum_helper(scalar_type, threads_per_block)
+        lines.append(f"    __shared__ {ctype} s_red[{smem_red_scalars}];")
+        lines.append(f"    const {ctype} blk_sum = cufc_block_reduce_sum(out_q_0, s_red);")
+        lines.append("    if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {")
+        lines.append("        atomicAdd(&y[0], blk_sum);")
+        lines.append("    }")
+        lines.append("}")
+        return "\n".join(lines), (M, M, cpb), cpb
 
     # Stage 4 (B^T) + Stage 5 (G^T): Adjoint sum-factorization per test component
     is_block_diag = ir.mode == "block_diagonal"
@@ -713,8 +724,9 @@ def _emit_3d_hex_kernel(
     Pt = sf.p1d_test
     Pc = sf.coord_tp.num_dofs_1d[0]
     gdim = ir.gdim
-    bs_test = ir.test_table.block_size
-    is_dg = ir.test_table.is_discontinuous
+    is_scalar = ir.mode == "scalar"
+    bs_test = 1 if ir.test_table is None else ir.test_table.block_size
+    is_dg = False if ir.test_table is None else ir.test_table.is_discontinuous
 
     needs_geom = _needs_geometry(ir)
     coord_scalars = (Pc * Pc * Pc * gdim) if needs_geom else 0
@@ -752,7 +764,9 @@ def _emit_3d_hex_kernel(
     is_block_diag = ir.mode == "block_diagonal"
     out_bs = (bs_test * bs_test) if is_block_diag else bs_test
     out_z_off: dict[tuple[int, str], int] = {}
-    if sf.is_diagonal:
+    if is_scalar:
+        pass
+    elif sf.is_diagonal:
         for comp in range(out_bs):
             z_tabs = sorted(
                 {
@@ -907,6 +921,8 @@ def _emit_3d_hex_kernel(
     # Declare output slab pointers
     for (comp, tag), off_val in out_z_off.items():
         lines.append(f"    {ctype}* s_out_{comp}_{tag} = s_cell + {off_val};")
+    if is_scalar:
+        lines.append(f"    {ctype} scalar_acc = {zero};")
 
     # Main z-sweep loop over qz = 0 .. Q - 1
     lines.append(f"    for (int qz = 0; qz < {Q}; ++qz) {{")
@@ -1039,6 +1055,18 @@ def _emit_3d_hex_kernel(
     for k, rid in enumerate(roots):
         lines.append(f"            out_q_{k} = {expr_map[rid]};")
     lines.append("        }")
+
+    if is_scalar:
+        lines.append("        scalar_acc += out_q_0;")
+        lines.append("    }")  # end qz loop
+        _, smem_red_scalars = emit_block_reduce_sum_helper(scalar_type, threads_per_block)
+        lines.append(f"    __shared__ {ctype} s_red[{smem_red_scalars}];")
+        lines.append(f"    const {ctype} blk_sum = cufc_block_reduce_sum(scalar_acc, s_red);")
+        lines.append("    if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {")
+        lines.append("        atomicAdd(&y[0], blk_sum);")
+        lines.append("    }")
+        lines.append("}")
+        return "\n".join(lines), (M, M, cpb), cpb
 
     # Stage 4 (B^T) x- and y-adjoint for this qz slice -> accumulate into s_out_{comp}_{tag}
     if sf.is_diagonal:
@@ -1366,6 +1394,11 @@ def generate_tensor_cuda_source(
             cells_per_block_override=cells_per_block_override,
             min_blocks_per_sm_override=min_blocks_per_sm_override,
         )
+
+    if ir.mode == "scalar":
+        threads_total = block_dim[0] * block_dim[1] * block_dim[2]
+        helper_src, _ = emit_block_reduce_sum_helper(scalar_type, threads_total)
+        header = f"{header}\n\n{helper_src}" if header else helper_src
 
     source = f"{header}\n\n{body}\n"
     return source, block_dim, cpb, DofmapLayout.AOS

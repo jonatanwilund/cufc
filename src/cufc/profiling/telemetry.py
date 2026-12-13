@@ -104,11 +104,13 @@ def benchmark_operator(
             d_x = to_device(x_host, device=dev, stream=stream)
             owned.append(d_x)
 
-        y_len = (
-            mesh.total_dofs * op.ir.test_table.block_size
-            if op.ir.mode == "block_diagonal"
-            else mesh.total_dofs
-        )
+        if op.ir.mode == "scalar":
+            y_len = 1
+        elif op.ir.mode == "block_diagonal":
+            assert op.ir.test_table is not None
+            y_len = mesh.total_dofs * op.ir.test_table.block_size
+        else:
+            y_len = mesh.total_dofs
         d_y = dev.allocate(y_len * op.dtype.itemsize, stream=stream)
         owned.append(d_y)
 

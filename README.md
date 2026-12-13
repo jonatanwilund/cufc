@@ -4,7 +4,7 @@
 
 ## Key Features
 
-- **Register-Aware UFL → CUDA Compilation**: Lowers UFL forms (linear `action`, `adjoint`, `residual`, `diagonal`, `block_diagonal`, exact `ufl.derivative` Jacobians, and multi-integral `dx` + `ds` + `dS` forms) into fused, self-contained CUDA C++ kernels with `0 B` register spills.
+- **Register-Aware UFL → CUDA Compilation**: Lowers UFL forms (linear `action`, `adjoint`, `residual`, `diagonal`, `block_diagonal`, rank-0 `scalar` functionals with GPU block reductions, exact `ufl.derivative` Jacobians, and multi-integral `dx` + `ds` + `dS` forms) into fused, self-contained CUDA C++ kernels with `0 B` register spills.
 - **Multi-Strategy Code Generation**:
   - **Tensor-product cells (`quadrilateral`, `hexahedron`)**: Two-way sum factorization (`BLOCK_3D_SUMFACT`, `BLOCK_2D_ZSWEEP_SUMFACT` for $p=1\dots 7$ with bank-conflict padding and collocated GLL fast paths) **and** direct low-order kernels (`ONE_THREAD_PER_CELL`, sub-warp `WARP_PER_CELL`) automatically compared by an occupancy-, FLOP-, and barrier-aware cost model.
   - **Simplices (`triangle`, `tetrahedron`)**: Coalesced SoA `ONE_THREAD_PER_CELL`, sub-warp cooperative `WARP_PER_CELL` (`__syncwarp()`), and `BLOCK_PER_CELL_SIMPLEX`.
@@ -57,6 +57,10 @@ a = (ufl.inner(ufl.grad(u), ufl.grad(v)) + u * v) * ufl.dx
 
 # Analytical cost-model compile (zero tuning overhead)
 op = compile_form(a, mode="action")
+
+# Rank-0 scalar functionals (energy, L2/H1 norms, fluxes, multi-integral dx + ds + dS)
+J_op = compile_form((ufl.inner(ufl.grad(w), ufl.grad(w)) + w * w) * ufl.dx, mode="scalar")
+# energy = J_op.scalar_numpy(mesh, coeff_arrays={0: w_arr})  # or coeff_buffers={0: d_w}
 
 # Or empirically race strategies/launch configs on your GPU (cached on disk)
 with MeshGPU(coords, coord_dofmap, test_dofmap, num_dofs=n_dofs) as mesh:

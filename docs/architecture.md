@@ -7,7 +7,7 @@ This document describes the architecture, module layout, and implemented capabil
 ## 1. End-to-End Compilation & Execution Pipeline
 
 ```text
-User UFL Form (a(u, v), F(u; v), or F(t, u, u_dot; v)) + MeshGPU
+User UFL Form (a(u, v), F(u; v), F(t, u, u_dot; v), or J(u)) + MeshGPU
   │
   ▼  Stage 1: Symbolic Frontend (cufc.frontend)
      • Uses UFL: ufl.action, ufl.derivative, ufl.adjoint, ufl.extract_blocks
@@ -30,7 +30,8 @@ User UFL Form (a(u, v), F(u; v), or F(t, u, u_dot; v)) + MeshGPU
   ▼  Stage 4: CUDA C++ Codegen (cufc.codegen)
      • Emits self-contained extern "C" __global__ CUDA C++ kernels with __launch_bounds__
      • Emits __constant__ Basix tables, __shared__ staging, symmetric BC masking,
-       and atomicAdd / non-atomic DG scatter across cell and facet (ds/dS) kernels
+       warp-shuffle / shared-memory block reductions (mode="scalar"), and
+       atomicAdd / non-atomic DG scatter across cell and facet (ds/dS) kernels
   │
   ▼  Stage 5: JIT Compilation, Introspection & Auto-Tuning (cufc.jit / cufc.profiling)
      • Compiles via cuda.core / NVRTC with persistent disk cubin cache (CUFC_CACHE_DIR)
@@ -128,8 +129,8 @@ cufc/
 
 ## 4. Implementation Status & Future Extensions
 
-### Implemented (Verified with 196 Tests + `compute-sanitizer`)
-- Cell (`dx`), exterior facet (`ds`), and interior facet (`dS`) integrals on `triangle`, `quadrilateral`, `tetrahedron`, `hexahedron` (FP64 & FP32, affine and curved/non-affine geometry).
+### Implemented (Verified with 230 Tests + `compute-sanitizer`)
+- Cell (`dx`), exterior facet (`ds`), and interior facet (`dS`) integrals on `interval`, `triangle`, `quadrilateral`, `tetrahedron`, `hexahedron` (FP64 & FP32, affine and curved/non-affine geometry), including rank-0 `mode="scalar"` functionals (`op.scalar_numpy(...)`, `BoundOperator`, `autotune_form`) with built-in GPU block reductions.
 - Two-way sum factorization for $p = 1 \dots 7$ (2D quads & 3D hexes, GL & collocated GLL), plus direct 1-thread/cell and sub-warp cooperative execution on all cell types.
 - Register-budget scheduler with rematerialization, `cuFuncGetAttribute` introspection, CUDA-event roofline telemetry (`benchmark_operator`), and persistent multi-strategy `autotune_form()`.
 - Full GPU-resident PETSc stack: `CufcMatShell`, `CufcSNESProblem`, `CufcTSProblem` (with `autotune=True`), `CufcBlockJacobiPC`, `CufcBlockMatShell`, `CufcPMultigrid`, `DistributedCufcMatShell`, and `CapturedOperatorGraph`.

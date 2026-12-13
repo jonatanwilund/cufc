@@ -37,7 +37,7 @@ from petsc4py import PETSc  # type: ignore[import-untyped]
 from cufc import MeshGPU, compile_cuda_kernel, compile_form
 from cufc.jit.nvrtc_backend import from_device, to_device
 from cufc.petsc import CufcTSProblem
-from cufc.petsc.vec_interop import get_petsc_stream
+from cufc.petsc.vec_interop import get_petsc_stream, petsc_vec_buffer
 
 GAMMA = 1.4
 
@@ -756,6 +756,14 @@ def run_sod_simulation(
             op_md = compile_form(ufl.inner(dU_t, W) * dx_q, mode="diagonal", warn_on_spills=False)
             md_np = op_md.apply_numpy(mesh)
 
+        # Rank-0 GPU scalar functionals for exact mass and total-energy conservation checks
+        op_total_mass = compile_form(U[0] * dx_q, mode="scalar", warn_on_spills=False)
+        op_total_energy = compile_form(U[3] * dx_q, mode="scalar", warn_on_spills=False)
+        u_scalar_dm = {
+            layout: mesh.get_test_dofmap(layout)
+            for layout in {op_total_mass.dofmap_layout, op_total_energy.dofmap_layout}
+        }
+
         with CufcTSProblem(
             ifunction_form,
             U,
@@ -1039,6 +1047,15 @@ def run_sod_simulation(
             ts.setMaxTime(t_end)
             ts.setTimeStep(cfl * h_min / float(np.sqrt(GAMMA)))
 
+            stream.sync()
+            with petsc_vec_buffer(u_vec, mode="r") as d_u0:
+                mass0 = op_total_mass.scalar_numpy(
+                    mesh, coeff_buffers={0: d_u0}, coeff_dofmaps={0: u_scalar_dm}
+                )
+                energy0 = op_total_energy.scalar_numpy(
+                    mesh, coeff_buffers={0: d_u0}, coeff_dofmaps={0: u_scalar_dm}
+                )
+
             t_solve_start = time.perf_counter()
             try:
                 ts.solve(u_vec)
@@ -1048,6 +1065,7 @@ def run_sod_simulation(
                         f"PETSc TS failed at step {ts.getStepNumber()} "
                         f"(t={ts.getTime():.5f}, reason={reason})"
                     )
+                stream.sync()
                 total_wall = time.perf_counter() - t_solve_start
                 vtu_io_s = float(state_box["vtu_io_s"])
                 elapsed = max(total_wall - vtu_io_s, 1e-9)
@@ -1056,6 +1074,16 @@ def run_sod_simulation(
                 total_newton_its = int(ts.getSNESIterations())
                 total_ksp_its = int(ts.getKSPIterations())
                 mdof_steps_s = (n_dofs * steps_taken) / (elapsed * 1e6)
+
+                with petsc_vec_buffer(u_vec, mode="r") as d_uT:
+                    massT = op_total_mass.scalar_numpy(
+                        mesh, coeff_buffers={0: d_uT}, coeff_dofmaps={0: u_scalar_dm}
+                    )
+                    energyT = op_total_energy.scalar_numpy(
+                        mesh, coeff_buffers={0: d_uT}, coeff_dofmaps={0: u_scalar_dm}
+                    )
+                rel_dm = abs(massT - mass0) / max(abs(mass0), 1e-30)
+                rel_dE = abs(energyT - energy0) / max(abs(energy0), 1e-30)
 
                 if save_every > 0:
                     pvd_path = out_dir / "sod.pvd"
@@ -1087,6 +1115,9 @@ def run_sod_simulation(
                 print(
                     f"Centerline L1 error vs. exact Sod Riemann solution at T={t_curr:.4f}: "
                     f"rho={l1_rho:.4e}, u={l1_u:.4e}, p={l1_p:.4e}"
+                )
+                print(
+                    f"Conservation (GPU mode='scalar'): |dM/M0|={rel_dm:.2e}, |dE/E0|={rel_dE:.2e}"
                 )
                 if save_every > 0:
                     print(f"ParaView time series written to: {pvd_path.resolve()}")
