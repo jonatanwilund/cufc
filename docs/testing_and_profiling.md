@@ -1,6 +1,6 @@
 # Testing, Built-In Telemetry, and Empirical GPU Auto-Tuning
 
-This document describes **`cufc`**'s automated verification suite, built-in compile-time and runtime profiling telemetry, CEED benchmark suite, and persistent multi-strategy GPU auto-tuner.
+This document describes **`cufem`**'s automated verification suite, built-in compile-time and runtime profiling telemetry, CEED benchmark suite, and persistent multi-strategy GPU auto-tuner.
 
 *(For manual CLI profiling with `ncu`, `nsys`, `compute-sanitizer`, and PETSc `-log_view`, see [profiling.md](./profiling.md).)*
 
@@ -8,32 +8,34 @@ This document describes **`cufc`**'s automated verification suite, built-in comp
 
 ## 1. Automated Test Suite (`tests/`)
 
-The test suite currently contains **196 active automated tests** (unit + GPU correctness + convergence + end-to-end PDE problem verification):
+The test suite currently contains **245 active automated tests** (unit + GPU correctness + convergence + end-to-end PDE problem verification):
 
 ### Unit Tests (`tests/unit/`, CPU-runnable + JIT/auto-tuner GPU tests)
 - **[test_frontend.py](../tests/unit/test_frontend.py)**: UFL lowering (`action`, `adjoint`, `derivative`, `extract_blocks`), Basix tabulation, tensor-product DOF permutations, and GLL collocation detection.
 - **[test_ir_and_register_model.py](../tests/unit/test_ir_and_register_model.py)**: Scalar DAG construction, `COND` folding, register-pressure scheduler & rematerialization, unified strategy selection across simplices & quads/hexes (`Q1` direct/sub-warp vs. `Q2+`/`H1+` sum-factorization), and explicit `strategy_override` validation.
-- **[test_jit_smoke.py](../tests/unit/test_jit_smoke.py)**: NVRTC compilation, disk cubin caching, and `cuFuncGetAttribute` introspection smoke tests.
+- **[test_jit_smoke.py](../tests/unit/test_jit_smoke.py)**: NVRTC compilation, disk cubin caching (`CUFEM_CACHE_DIR`), and `cuFuncGetAttribute` introspection smoke tests.
 - **[test_telemetry_and_autotune.py](../tests/unit/test_telemetry_and_autotune.py)**: `benchmark_operator()` / `ProfileReport` JSON export, multi-strategy `autotune_form()` racing `ONE_THREAD_PER_CELL` vs. `WARP_PER_CELL` vs. `BLOCK_3D_SUMFACT` on distorted (non-affine) `Q1` quads and 3D hexes, spill rejection, and disk cache hits.
 
 ### GPU Correctness, Integration & Convergence Tests (`tests/correctness/`, `tests/convergence/`)
 - **[test_simplex_mvp.py](../tests/correctness/test_simplex_mvp.py)**: 2D/3D simplex operators (`triangle`, `tetrahedron`, $P_1\text{–}P_3$, FP64 & FP32), exact reference comparison, and MMS convergence.
 - **[test_sum_factorization.py](../tests/correctness/test_sum_factorization.py)**: 2D quad and 3D hex two-way sum factorization across $p = 1 \dots 7$ (GL & collocated GLL, standard & TP Basix elements), curved isoparametric $Q_2$ hexes, and $Q_3$ MMS convergence with PETSc CG.
-- **[test_petsc_matshell.py](../tests/correctness/test_petsc_matshell.py)**: `CufcMatShell` (`MatComputeOperator` entry-by-entry check, `multAdd`, `multTranspose`, `getDiagonal`, BC symmetry, GPU CG/GMRES solves).
-- **[test_nonlinear_mixed_dg.py](../tests/convergence/test_nonlinear_mixed_dg.py)**: Nonlinear `CufcSNESProblem` (Taylor remainder $\mathcal{O}(h^2)$ check + Newton solve), mixed-space `CufcBlockMatShell` (`MatNest` / `PCFIELDSPLIT`), exterior (`ds`) Neumann/Robin BCs, and interior (`dS`) SIPG Discontinuous Galerkin convergence.
-- **[test_ts.py](../tests/correctness/test_ts.py)**: `CufcTSProblem` across `bdf`, `cn`, `beuler`, `rosw`, `arkimex` (fully implicit and IMEX), temporal convergence order, coupled weak-BC Euler with `CufcBlockJacobiPC`, and `CufcTSProblem(..., autotune=True)` on multi-integral `Q1` forms with DG0 coefficients.
+- **[test_petsc_matshell.py](../tests/correctness/test_petsc_matshell.py)**: `MatShell` (`MatComputeOperator` entry-by-entry check, `multAdd`, `multTranspose`, `getDiagonal`, BC symmetry, GPU CG/GMRES solves).
+- **[test_nonlinear_mixed_dg.py](../tests/convergence/test_nonlinear_mixed_dg.py)**: Nonlinear `SNESProblem` (Taylor remainder $\mathcal{O}(h^2)$ check + Newton solve), mixed-space `BlockMatShell` (`MatNest` / `PCFIELDSPLIT`), exterior (`ds`) Neumann/Robin BCs, and interior (`dS`) SIPG Discontinuous Galerkin convergence.
+- **[test_ts.py](../tests/correctness/test_ts.py)**: `TSProblem` across `bdf`, `cn`, `beuler`, `rosw`, `arkimex` (fully implicit and IMEX), temporal convergence order, coupled weak-BC Euler with `BlockJacobiPC`, and `TSProblem(..., autotune=True)` on multi-integral `Q1` forms with DG0 coefficients.
 - **[test_euler_forms.py](../tests/correctness/test_euler_forms.py)**: Weak Euler `ds` fluxes, scalar diagonal, and $4 \times 4$ nodal block-diagonal verification.
-- **[test_step9_mpi_pmg_graphs.py](../tests/correctness/test_step9_mpi_pmg_graphs.py)**: `CufcPMultigrid` ($p$-multigrid V-cycles), `DistributedCufcMatShell` ghost-scatter overlap, and `CapturedOperatorGraph` CUDA Graph replay.
+- **[test_scalar_functional.py](../tests/correctness/test_scalar_functional.py)**: Rank-0 `mode="scalar"` functionals across all 5 strategies, cell types, `dx`/`ds`/`dS`, `BoundOperator`, and `autotune_form`.
+- **[test_subdomains_and_bcs.py](../tests/correctness/test_subdomains_and_bcs.py)**: Additive subdomain-tagged `dx(tag)`/`ds(tag)`/`dS(tag)` integrals and unified inhomogeneous / 100% GPU-resident time-dependent Dirichlet BCs across `MatShell`, `BlockMatShell`, `SNESProblem`, and `TSProblem`.
+- **[test_step9_mpi_pmg_graphs.py](../tests/correctness/test_step9_mpi_pmg_graphs.py)**: `PMultigrid` ($p$-multigrid V-cycles), `DistributedMatShell` ghost-scatter overlap, and `CapturedOperatorGraph` CUDA Graph replay.
 
 ### End-to-End PDE Problem Verification Suite (`tests/problems/`, `@pytest.mark.problem`)
 Eight canonical PDE suites (24 parametrized cases) verifying full UFL → GPU PETSc solve accuracy (MMS $L^2$/$H^1$/temporal rates, invariants, and spill checks):
 - **[test_mixed_bc_poisson.py](../tests/problems/test_mixed_bc_poisson.py)**: 2D/3D variable-coefficient Poisson–Helmholtz with simultaneous Dirichlet, Neumann, and Robin BCs.
-- **[test_linear_elasticity.py](../tests/problems/test_linear_elasticity.py)**: 3D linear elasticity on tets (`CufcBlockJacobiPC`) and $Q_2$ hexes (`CufcPMultigrid`).
-- **[test_neohookean.py](../tests/problems/test_neohookean.py)**: 3D finite-strain Neo-Hookean hyperelasticity full `CufcSNESProblem` + `CufcBlockJacobiPC` solve on tets and hexes.
-- **[test_stokes.py](../tests/problems/test_stokes.py)**: 2D Taylor–Hood ($P_2\text{–}P_1$ & $Q_2\text{–}Q_1$) incompressible Stokes via `CufcBlockMatShell` (`MatNest`) + `MINRES` + `PCFIELDSPLIT`.
+- **[test_linear_elasticity.py](../tests/problems/test_linear_elasticity.py)**: 3D linear elasticity on tets (`BlockJacobiPC`) and $Q_2$ hexes (`PMultigrid`).
+- **[test_neohookean.py](../tests/problems/test_neohookean.py)**: 3D finite-strain Neo-Hookean hyperelasticity full `SNESProblem` + `BlockJacobiPC` solve on tets and hexes.
+- **[test_stokes.py](../tests/problems/test_stokes.py)**: 2D Taylor–Hood ($P_2\text{–}P_1$ & $Q_2\text{–}Q_1$) incompressible Stokes via `BlockMatShell` (`MatNest`) + `MINRES` + `PCFIELDSPLIT`.
 - **[test_supg_convection_diffusion.py](../tests/problems/test_supg_convection_diffusion.py)**: 2D advection-dominated SUPG convection–diffusion MMS, `MatMultTranspose`, and boundary-layer oscillation suppression.
 - **[test_sipg_dg_poisson.py](../tests/problems/test_sipg_dg_poisson.py)**: 2D SIPG Discontinuous Galerkin Poisson (`dx + dS + ds`) for $\text{DG}_1$/$\text{DG}_2$ on triangles and quads.
-- **[test_nonlinear_transient.py](../tests/problems/test_nonlinear_transient.py)**: 2D transient nonlinear viscous Burgers (`CufcTSProblem` `BDF2`/`CN`, `time_constant`, spatial/temporal convergence, energy dissipation).
+- **[test_nonlinear_transient.py](../tests/problems/test_nonlinear_transient.py)**: 2D transient nonlinear viscous Burgers (`TSProblem` `BDF2`/`CN`, `time_constant`, spatial/temporal convergence, energy dissipation).
 - **[test_compressible_euler_sod.py](../tests/problems/test_compressible_euler_sod.py)**: 2D compressible Euler Sod shock tube on triangles and quads (exact Riemann $L^1$ convergence, mass/energy conservation, positivity).
 
 ### Running Tests & Memory Safety Checks
@@ -54,7 +56,7 @@ compute-sanitizer --tool memcheck --report-api-errors no --error-exitcode 1 \
 
 ## 2. Built-In Compiler Telemetry & Profiling
 
-### 2.1 Compile-Time Resource Introspection (`cufc.jit.introspection`)
+### 2.1 Compile-Time Resource Introspection (`cufem.cufc.jit.introspection`)
 Immediately after NVRTC loads a kernel, `inspect_kernel()` queries the CUDA Driver API and attaches a `KernelStats` object to `op.compiled.stats`:
 - `num_regs` (`CU_FUNC_ATTRIBUTE_NUM_REGS`)
 - `local_size_bytes` (`CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES` — spill detector; warns when `> 0`)
@@ -62,11 +64,11 @@ Immediately after NVRTC loads a kernel, `inspect_kernel()` queries the CUDA Driv
 - `const_size_bytes` (`CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES`)
 - `max_active_blocks_per_sm` & `theoretical_occupancy` (`cuOccupancyMaxActiveBlocksPerMultiprocessor`)
 
-### 2.2 Runtime Benchmarking & Roofline Report (`cufc.profiling.telemetry`)
+### 2.2 Runtime Benchmarking & Roofline Report (`cufem.profiling.telemetry`)
 `benchmark_operator(op, mesh, ...)` measures GPU performance using deferred `cuda.core.Event` pairs (avoiding per-iteration host sync distortion) and returns a `ProfileReport`:
 
 ```python
-from cufc import benchmark_operator
+from cufem import benchmark_operator
 
 rep = benchmark_operator(op, mesh, warmup=3, repeats=20)
 print(rep.summary())
@@ -76,8 +78,8 @@ json_str = rep.to_json()
 Reports:
 - Timing stats: `min_us`, `median_us`, `p95_us`, `max_us`
 - Throughput: `gdofs_per_sec`, `achieved_gflops`, `achieved_bandwidth_gbs`, `bandwidth_efficiency_pct`, `arithmetic_intensity`
-- Supports `action`, `residual`, `diagonal`, and `block_diagonal` modes, multi-integral operators (`dx + ds + dS`), and pre-populated GPU `coeff_buffers` / `coeff_dofmaps` / `constants_buffer`.
-- Optional NVTX markers via `nvtx_range(...)` ([nvtx.py](../src/cufc/profiling/nvtx.py)).
+- Supports `action`, `residual`, `diagonal`, `block_diagonal`, and `scalar` modes, multi-integral operators (`dx + ds + dS`), and pre-populated GPU `coeff_buffers` / `coeff_dofmaps` / `constants_buffer`.
+- Optional NVTX markers via `nvtx_range(...)` ([nvtx.py](../src/cufem/profiling/nvtx.py)).
 
 ---
 
@@ -91,7 +93,7 @@ uv run python benchmarks/ceed_bp.py
 
 ---
 
-## 4. Multi-Strategy Empirical Auto-Tuner (`cufc.jit.autotune`)
+## 4. Multi-Strategy Empirical Auto-Tuner (`cufem.profiling.autotune`)
 
 `autotune_form()` empirically races eligible kernel strategies and launch parameters directly on the target GPU and caches the winner on disk:
 
@@ -105,5 +107,5 @@ uv run python benchmarks/ceed_bp.py
 ### Execution & Caching Flow
 1. Computes a SHA-256 cache key across all integral IR graphs, cell type, degree, quadrature, `scalar_type`, and GPU `sm_arch`.
 2. On a cache miss: compiles each candidate via NVRTC (reusing the cubin cache), skips configs exceeding per-block shared memory, benchmarks via `benchmark_operator()`, filters out spilling configs (`local_size_bytes > 0` across all sub-integrals when `reject_spills=True`), and picks the lowest `median_us` winner.
-3. Persists the winning `TuneConfig` atomically to `$CUFC_CACHE_DIR/autotune/sm_<arch>/<key>.json`.
-4. On a cache hit: reloads the cached cubin directly (`benchmark_on_cache_hit=False` in `CufcTSProblem(autotune=True)` for near-instant startup).
+3. Persists the winning `TuneConfig` atomically to `$CUFEM_CACHE_DIR/autotune/sm_<arch>/<key>.json` (default `~/.cache/cufem`).
+4. On a cache hit: reloads the cached cubin directly (`benchmark_on_cache_hit=False` in `TSProblem(autotune=True)` for near-instant startup).

@@ -12,8 +12,8 @@ import ufl
 
 PETSc = pytest.importorskip("petsc4py.PETSc")
 
-from cufc import CompileOptions, MeshGPU  # noqa: E402
-from cufc.petsc import CufcTSProblem  # noqa: E402
+from cufem import CompileOptions, MeshGPU  # noqa: E402
+from cufem.petsc import TSProblem  # noqa: E402
 from tests.problems._helpers import (  # noqa: E402
     assert_zero_spills,
     build_element_dofmap,
@@ -39,7 +39,7 @@ def test_problem_2d_viscous_burgers_spatial_mms(
     cell_type: Literal["triangle", "quadrilateral"],
     tmp_path: Path,
 ) -> None:
-    """2D nonlinear viscous Burgers via CufcTSProblem(BDF2, time_constant): O(h^2) spatial MMS."""
+    """2D nonlinear viscous Burgers via TSProblem(BDF2, time_constant): O(h^2) spatial MMS."""
     skip_unless_float64()
 
     nu = 0.05
@@ -83,7 +83,7 @@ def test_problem_2d_viscous_burgers_spatial_mms(
             MeshGPU(
                 coords, cells, dofmap, num_dofs=dof_coords.shape[0], block_size=2, bc_dofs=bc_dofs
             ) as mesh,
-            CufcTSProblem(
+            TSProblem(
                 F_burgers,
                 u,
                 u_dot,
@@ -189,7 +189,7 @@ def test_problem_2d_viscous_burgers_temporal_order_and_energy_decay(
     with MeshGPU(
         coords, cells, dofmap, num_dofs=dof_coords.shape[0], block_size=2, bc_dofs=bc_dofs
     ) as mesh:
-        with CufcTSProblem(
+        with TSProblem(
             F_forced,
             u,
             u_dot,
@@ -241,7 +241,7 @@ def test_problem_2d_viscous_burgers_temporal_order_and_energy_decay(
                 + ufl.inner(ufl.dot(ufl.grad(u), u), v)
                 + nu * ufl.inner(ufl.grad(u), ufl.grad(v))
             ) * dx_q
-            with CufcTSProblem(
+            with TSProblem(
                 F_free,
                 u,
                 u_dot,

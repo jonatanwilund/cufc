@@ -1,6 +1,6 @@
-# `cufc` Architecture & Package Layout
+# `cufem` Architecture & Package Layout
 
-This document describes the architecture, module layout, and implemented capabilities of the **`cufc`** (CUDA Form Compiler) Python package. For deeper background on individual layers, see [ffcx.md](./ffcx.md), [ufl.md](./ufl.md), [cuda.md](./cuda.md), [petsc_matshell.md](./petsc_matshell.md), [testing_and_profiling.md](./testing_and_profiling.md), and [profiling.md](./profiling.md).
+This document describes the architecture, module layout, and implemented capabilities of the **`cufem`** (CUDA Finite Element Method) Python package and its internal **`cufem.cufc`** (CUDA Form Compiler) subpackage. For deeper background on individual layers, see [ffcx.md](./ffcx.md), [ufl.md](./ufl.md), [cuda.md](./cuda.md), [petsc_matshell.md](./petsc_matshell.md), [testing_and_profiling.md](./testing_and_profiling.md), and [profiling.md](./profiling.md).
 
 ---
 
@@ -9,97 +9,113 @@ This document describes the architecture, module layout, and implemented capabil
 ```text
 User UFL Form (a(u, v), F(u; v), F(t, u, u_dot; v), or J(u)) + MeshGPU
   │
-  ▼  Stage 1: Symbolic Frontend (cufc.frontend)
+  ▼  Stage 1: Symbolic Frontend (cufem.cufc.frontend)
      • Uses UFL: ufl.action, ufl.derivative, ufl.adjoint, ufl.extract_blocks
      • Calls ufl.algorithms.compute_form_data(...)
      • Extracts Basix elements, 1D/ND tables (get_tensor_product_representation + DOF
        permutation), facet tables, and quadrature rules (including collocated GLL detection)
   │
-  ▼  Stage 2: GPU-Aware IR (cufc.ir)
+  ▼  Stage 2: GPU-Aware IR (cufem.cufc.ir)
      • Lowers each integral (dx, ds, dS) into fused stages: G (Gather) → B (Eval) → D (Physics) → B^T (Int) → G^T (Scatter)
      • Builds CSE/simplified scalar DAG (COND folding, piecewise vs. varying classification)
      • Plans two-way sum factorization (quad/hex) and exact rank-2 → rank-1 diagonal / b×b block-diagonal extraction
   │
-  ▼  Stage 3: Register-Aware Optimization & Strategy Selection (cufc.optimize)
+  ▼  Stage 3: Register-Aware Optimization & Strategy Selection (cufem.cufc.optimize)
      • Estimates live register peak & triggers budget-aware scheduling / rematerialization
      • Unified cost model compares ONE_THREAD_PER_CELL, WARP_PER_CELL (sub-warp),
        BLOCK_PER_CELL_SIMPLEX, BLOCK_3D_SUMFACT, and BLOCK_2D_ZSWEEP_SUMFACT using
        occupancy, lane efficiency, basis FLOP speedup, and __syncthreads() barrier cost
      • Inserts +1 shared-memory bank-conflict padding on even tensor-product strides
   │
-  ▼  Stage 4: CUDA C++ Codegen (cufc.codegen)
+  ▼  Stage 4: CUDA C++ Codegen (cufem.cufc.codegen)
      • Emits self-contained extern "C" __global__ CUDA C++ kernels with __launch_bounds__
      • Emits __constant__ Basix tables, __shared__ staging, symmetric BC masking,
        warp-shuffle / shared-memory block reductions (mode="scalar"), and
        atomicAdd / non-atomic DG scatter across cell and facet (ds/dS) kernels
   │
-  ▼  Stage 5: JIT Compilation, Introspection & Auto-Tuning (cufc.jit / cufc.profiling)
-     • Compiles via cuda.core / NVRTC with persistent disk cubin cache (CUFC_CACHE_DIR)
+  ▼  Stage 5: JIT Compilation, Introspection & Auto-Tuning (cufem.cufc.jit / cufem.profiling)
+     • Compiles via cuda.core / NVRTC with persistent disk cubin cache (CUFEM_CACHE_DIR)
      • Queries cuFuncGetAttribute (NUM_REGS, LOCAL_SIZE_BYTES, SHARED_SIZE_BYTES, occupancy)
      • autotune_form() empirically races eligible strategies/launch configs on target GPU,
        rejects register spills, and caches the measured winner per (form, sm_arch, dtype)
   │
-  ▼  Stage 6: Runtime & PETSc GPU-Resident Solvers (cufc.runtime / cufc.petsc)
+  ▼  Stage 6: Runtime & PETSc GPU-Resident Solvers (cufem.runtime / cufem.petsc)
      • MeshGPU holds layout-matched SoA/AoS dofmaps, coords, exterior/interior facets,
        subdomain-tagged entity sets (dx/ds/dS), and Dirichlet BC masks/values
      • BoundOperator pre-packs CUDA launch args for minimal Python dispatch overhead
      • CapturedOperatorGraph records multi-stage operators as CUDA Graphs
-     • Zero-copy VECCUDA wrappers: CufcMatShell (KSP), CufcSNESProblem (SNES),
-       CufcTSProblem (TS), CufcBlockJacobiPC, CufcBlockMatShell (MatNest),
-       CufcPMultigrid (PCMG), DistributedCufcMatShell (MPI overlap)
+     • Zero-copy VECCUDA wrappers: MatShell (KSP), SNESProblem (SNES),
+       TSProblem (TS), BlockJacobiPC, BlockMatShell (MatNest),
+       PMultigrid (PCMG), DistributedMatShell (MPI overlap)
 ```
 
 ---
 
-## 2. Package Layout
+## 2. Package Layout & Acyclic Dependency DAG
+
+`cufem.cufc` is a strictly self-contained compiler subpackage with zero upward imports from `cufem.runtime`, `cufem.profiling`, `cufem.petsc`, or future adapters (`cufem.dolfinx`):
 
 ```text
-cufc/
-├── pyproject.toml
+cufem.cufc (pure UFL -> CUDA compiler)
+   ▲
+cufem.runtime (MeshGPU, MatrixFreeOperator, BoundOperator, CUDA Graphs)
+   ▲
+cufem.profiling (telemetry, NVTX, empirical GPU autotuner)
+   ▲
+cufem.petsc (MatShell, SNESProblem, TSProblem, BlockJacobiPC, BlockMatShell, PMultigrid, MPI)
+   ▲
+cufem.dolfinx (planned Milestone 2 DOLFINx mesh / FunctionSpace adapter)
+```
+
+```text
+cufem/
+├── pyproject.toml                  # Package name: "cufem"
 ├── README.md
 ├── docs/                           # Design, profiling, and integration guides
-├── src/cufc/
+├── src/cufem/
 │   ├── __init__.py                 # Top-level API: compile_form, autotune_form, MeshGPU, ...
-│   ├── frontend/
-│   │   ├── ufl_analysis.py         # compute_form_data, action/derivative/adjoint/extract_blocks
-│   │   └── basix_tables.py         # 1D & ND Basix tabulation, facet tables, GLL detection
-│   ├── ir/
-│   │   ├── gpu_ir.py               # Fused G → B → D → B^T → G^T KernelIR dataclasses
-│   │   ├── graph.py                # Scalar DAG builder, algebraic/COND simplification
-│   │   ├── sum_factorization.py    # 2D/3D tensor-product contraction planner
-│   │   └── diagonal.py             # Exact scalar diagonal & b×b nodal block-diagonal IR
-│   ├── optimize/
-│   │   ├── register_model.py       # Live-range analysis, register estimator, rematerialization
-│   │   └── strategy.py             # Unified multi-strategy cost model & LaunchPlan builder
-│   ├── codegen/
-│   │   ├── cuda_emitter.py         # CUDA C++ expressions, affine & non-affine geometry
-│   │   ├── kernel_tensor.py        # Sum-factorized quad/hex kernels (2D & 3D z-sweep)
-│   │   ├── kernel_simplex.py       # Direct 1-thread/cell, sub-warp, and block-per-cell kernels
-│   │   └── kernel_facets.py        # Exterior (ds) and interior (dS) facet kernels
-│   ├── jit/
-│   │   ├── nvrtc_backend.py        # cuda.core NVRTC compilation + persistent cubin cache
-│   │   ├── introspection.py        # cuFuncGetAttribute + occupancy + spill warnings
-│   │   └── autotune.py             # Multi-strategy empirical GPU auto-tuner + disk cache
-│   ├── profiling/
-│   │   ├── telemetry.py            # CUDA-event benchmarking, GDOFs/s, roofline ProfileReport
-│   │   └── nvtx.py                 # Optional NVTX range helpers
+│   ├── cufc/                       # Pure CUDA Form Compiler (zero upward imports)
+│   │   ├── __init__.py             # Compiler primitives: analyze_form, lower_integral_to_ir, ...
+│   │   ├── frontend/
+│   │   │   ├── ufl_analysis.py     # compute_form_data, action/derivative/adjoint/extract_blocks
+│   │   │   └── basix_tables.py     # 1D & ND Basix tabulation, facet tables, GLL detection
+│   │   ├── ir/
+│   │   │   ├── gpu_ir.py           # Fused G → B → D → B^T → G^T KernelIR dataclasses
+│   │   │   ├── graph.py            # Scalar DAG builder, algebraic/COND simplification
+│   │   │   ├── sum_factorization.py# 2D/3D tensor-product contraction planner
+│   │   │   └── diagonal.py         # Exact scalar diagonal & b×b nodal block-diagonal IR
+│   │   ├── optimize/
+│   │   │   ├── register_model.py   # Live-range analysis, register estimator, rematerialization
+│   │   │   └── strategy.py         # Unified multi-strategy cost model & LaunchPlan builder
+│   │   ├── codegen/
+│   │   │   ├── cuda_emitter.py     # CUDA C++ expressions, affine & non-affine geometry
+│   │   │   ├── kernel_tensor.py    # Sum-factorized quad/hex kernels (2D & 3D z-sweep)
+│   │   │   ├── kernel_simplex.py   # Direct 1-thread/cell, sub-warp, and block-per-cell kernels
+│   │   │   └── kernel_facets.py    # Exterior (ds) and interior (dS) facet kernels
+│   │   └── jit/
+│   │       ├── nvrtc_backend.py    # cuda.core NVRTC compilation + persistent cubin cache
+│   │       └── introspection.py    # cuFuncGetAttribute + occupancy + spill warnings
 │   ├── runtime/
-│   │   ├── mesh_gpu.py             # Device-resident SoA/AoS dofmaps, coords, facets, BC masks
+│   │   ├── mesh_gpu.py             # Device-resident SoA/AoS dofmaps, coords, facets, BC masks/values
 │   │   ├── operator.py             # MatrixFreeOperator, BoundOperator, compile_form()
 │   │   └── cuda_graph.py           # CapturedOperatorGraph for CUDA Graph replay
+│   ├── profiling/
+│   │   ├── telemetry.py            # CUDA-event benchmarking, GDOFs/s, roofline ProfileReport
+│   │   ├── nvtx.py                 # Optional NVTX range helpers
+│   │   └── autotune.py             # Multi-strategy empirical GPU auto-tuner + disk cache
 │   └── petsc/
 │       ├── vec_interop.py          # Zero-copy PETSc VECCUDA getCUDAHandle / stream interop
-│       ├── matshell.py             # CufcMatShell (KSP: mult, multAdd, multTranspose, getDiagonal)
-│       ├── snes.py                 # CufcSNESProblem (GPU-resident Newton-Krylov SNES)
-│       ├── ts.py                   # CufcTSProblem (GPU-resident implicit & IMEX PETSc TS)
-│       ├── block_jacobi.py         # CufcBlockJacobiPC (nodal b×b block-diagonal PC)
-│       ├── block_matshell.py       # CufcBlockMatShell (mixed-space MatNest / PCFIELDSPLIT)
-│       ├── pmultigrid.py           # CufcPMultigrid & CufcPTransferMat (GPU p-multigrid)
-│       └── ghost_scatter.py        # DistributedCufcMatShell + interior/boundary MPI overlap
+│       ├── matshell.py             # MatShell (KSP: mult, multAdd, multTranspose, getDiagonal, lift_rhs)
+│       ├── snes.py                 # SNESProblem (GPU-resident Newton-Krylov SNES)
+│       ├── ts.py                   # TSProblem (GPU-resident implicit & IMEX PETSc TS)
+│       ├── block_jacobi.py         # BlockJacobiPC (nodal b×b block-diagonal PC)
+│       ├── block_matshell.py       # BlockMatShell (mixed-space MatNest / PCFIELDSPLIT)
+│       ├── pmultigrid.py           # PMultigrid & PTransferMat (GPU p-multigrid)
+│       └── ghost_scatter.py        # DistributedMatShell + interior/boundary MPI overlap
 ├── tests/
 │   ├── unit/                       # Frontend, IR, register scheduler, strategy, JIT, autotune
 │   ├── correctness/                # Simplices, sum-fact p=1..7, PETSc KSP/TS, Euler weak BCs,
-│   │                               # p-multigrid, MPI overlap, CUDA Graphs
+│   │                               # subdomains/BCs, scalar mode, p-multigrid, MPI overlap, CUDA Graphs
 │   ├── convergence/                # Nonlinear SNES, mixed MatNest/FieldSplit, ds/dS SIPG DG
 │   └── problems/                   # 8 canonical end-to-end PDE problem verification suites
 ├── benchmarks/
@@ -112,8 +128,9 @@ cufc/
 
 ## 3. Key Architectural Decisions
 
-1. **Standalone compiler reusing `ufl` + `basix`, NOT an `ufcx.h` plugin**:
+1. **Standalone compiler (`cufem.cufc`) reusing `ufl` + `basix`, NOT an `ufcx.h` plugin**:
    - Enables full kernel fusion ($G^T B^T D B G$), strategy-matched `dofmap` layouts (SoA vs. AoS), in-kernel BC masking, and direct PETSc `VECCUDA` integration without CPU stack-array or single-cell ABI constraints.
+   - Keeping `cufem.cufc` acyclic ensures it can be split into a standalone PyPI distribution later if needed with minimal friction.
 2. **`ufl.action` + `ufl.derivative` as first-class primitives**:
    - Compiles rank-1 actions directly for linear `MatMult`, transpose `MatMultTranspose`, nonlinear residuals, exact Newton Jacobians, and exact shifted TS Jacobians ($\partial F/\partial u + \sigma\,\partial F/\partial \dot{u}$), plus exact rank-1 diagonal and $b \times b$ nodal block-diagonal extraction across `dx`, `ds`, and `dS`.
 3. **Register-pressure-first optimization**:
@@ -130,15 +147,16 @@ cufc/
 
 ## 4. Implementation Status & Future Extensions
 
-### Implemented (Verified with 244 Tests + `compute-sanitizer`)
+### Implemented (Verified with 245 Tests + `compute-sanitizer`)
 - Cell (`dx`), exterior facet (`ds`), and interior facet (`dS`) integrals — including DOLFINx-compatible additive subdomain tags `dx(tag)`, `ds(tag)`, `dS(tag)` and tuple tags — on `interval`, `triangle`, `quadrilateral`, `tetrahedron`, `hexahedron` (FP64 & FP32, affine and curved/non-affine geometry), including rank-0 `mode="scalar"` functionals (`op.scalar_numpy(...)`, `BoundOperator`, `autotune_form`) with built-in GPU block reductions.
-- Unified GPU Dirichlet BC storage (`MeshGPU(..., bc_dofs=..., bc_values=...)`, compact or full) with zero-host-sync `set_bc_values_device` / `apply_bc_values`, `CufcMatShell.lift_rhs`, `CufcBlockMatShell.lift_rhs`, `CufcSNESProblem.update_g_bc`, and 100% GPU-resident time-dependent BCs (`bc_updater` / `g_bc_fn`) in `CufcTSProblem`.
+- Unified GPU Dirichlet BC storage (`MeshGPU(..., bc_dofs=..., bc_values=...)`, compact or full) with zero-host-sync `set_bc_values_device` / `apply_bc_values`, `MatShell.lift_rhs`, `BlockMatShell.lift_rhs`, `SNESProblem.update_g_bc`, and 100% GPU-resident time-dependent BCs (`bc_updater` / `g_bc_fn`) in `TSProblem`.
 - Two-way sum factorization for $p = 1 \dots 7$ (2D quads & 3D hexes, GL & collocated GLL), plus direct 1-thread/cell and sub-warp cooperative execution on all cell types.
 - Register-budget scheduler with rematerialization, `cuFuncGetAttribute` introspection, CUDA-event roofline telemetry (`benchmark_operator`), and persistent multi-strategy `autotune_form()`.
-- Full GPU-resident PETSc stack: `CufcMatShell`, `CufcSNESProblem`, `CufcTSProblem` (with `autotune=True`), `CufcBlockJacobiPC`, `CufcBlockMatShell`, `CufcPMultigrid`, `DistributedCufcMatShell`, and `CapturedOperatorGraph`.
+- Full GPU-resident PETSc stack: `MatShell`, `SNESProblem`, `TSProblem` (with `autotune=True`), `BlockJacobiPC`, `BlockMatShell`, `PMultigrid`, `DistributedMatShell`, and `CapturedOperatorGraph`.
 - End-to-end 2D compressible Euler Sod shock-tube example (`examples/sod_shock_tube_bdf_rv.py`) and CEED `BP1`–`BP6` benchmark driver (`benchmarks/ceed_bp.py`).
 
 ### Potential Future Extensions
+- `cufem.dolfinx` adapter (Milestone 2): zero-boilerplate ingestion of DOLFINx `Mesh`, `FunctionSpace`, `MeshTags`, and `DirichletBC` into `MeshGPU` + `cufem.petsc`.
 - Optional thin C/C++ PETSc `MatShell` callback shim for eliminating the remaining ~10–15 μs Python callback overhead on tiny meshes.
 - $H(\text{div})$ (Raviart–Thomas) and $H(\text{curl})$ (Nédélec) covariant/contravariant Piola pullbacks.
 - ILP-based DAG instruction scheduling for very large 3D nonlinear constitutive laws (e.g., compressible Navier–Stokes / hyperelasticity).

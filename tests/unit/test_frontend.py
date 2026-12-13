@@ -1,4 +1,4 @@
-"""Pure-CPU unit tests for cufc.frontend (UFL analysis & Basix tabulation)."""
+"""Pure-CPU unit tests for cufem.cufc.frontend (UFL analysis & Basix tabulation)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import ufl
 
-from cufc.frontend import (
+from cufem.cufc.frontend import (
     analyze_form,
     build_quadrature_rule,
     extract_basix_element,

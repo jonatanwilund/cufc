@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 import ufl
 
-from cufc import (
+from cufem import (
     CompileOptions,
     MeshGPU,
     TuneConfig,
@@ -135,11 +135,11 @@ def test_autotune_form_searches_caches_and_preserves_numerics(tmp_path: Path) ->
 
 @pytest.mark.gpu
 def test_autotune_races_all_strategies_on_distorted_q1_quad(tmp_path: Path) -> None:
-    from cufc.frontend import analyze_form
-    from cufc.ir import lower_integral_to_ir
-    from cufc.jit.autotune import _generate_candidate_configs
-    from cufc.jit.introspection import get_device_info
-    from cufc.optimize.strategy import ExecutionStrategy
+    from cufem.cufc.frontend import analyze_form
+    from cufem.cufc.ir import lower_integral_to_ir
+    from cufem.cufc.jit.introspection import get_device_info
+    from cufem.cufc.optimize.strategy import ExecutionStrategy
+    from cufem.profiling.autotune import _generate_candidate_configs
     from tests.correctness.test_simplex_mvp import _unit_square_quads
 
     coords, cells = _unit_square_quads(6, 6)

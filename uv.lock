@@ -2,18 +2,18 @@ version = 1
 revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
-    "python_full_version >= '3.15' and sys_platform == 'linux' and extra != 'extra-4-cufc-cu12' and extra == 'extra-4-cufc-cu13'",
-    "python_full_version >= '3.15' and sys_platform != 'linux' and extra != 'extra-4-cufc-cu12' and extra == 'extra-4-cufc-cu13'",
-    "python_full_version < '3.15' and sys_platform == 'linux' and extra != 'extra-4-cufc-cu12' and extra == 'extra-4-cufc-cu13'",
-    "python_full_version < '3.15' and sys_platform != 'linux' and extra != 'extra-4-cufc-cu12' and extra == 'extra-4-cufc-cu13'",
-    "python_full_version >= '3.15' and extra == 'extra-4-cufc-cu12' and extra != 'extra-4-cufc-cu13'",
-    "python_full_version < '3.15' and extra == 'extra-4-cufc-cu12' and extra != 'extra-4-cufc-cu13'",
-    "python_full_version >= '3.15' and extra != 'extra-4-cufc-cu12' and extra != 'extra-4-cufc-cu13'",
-    "python_full_version < '3.15' and extra != 'extra-4-cufc-cu12' and extra != 'extra-4-cufc-cu13'",
+    "python_full_version >= '3.15' and sys_platform == 'linux' and extra != 'extra-5-cufem-cu12' and extra == 'extra-5-cufem-cu13'",
+    "python_full_version >= '3.15' and sys_platform != 'linux' and extra != 'extra-5-cufem-cu12' and extra == 'extra-5-cufem-cu13'",
+    "python_full_version < '3.15' and sys_platform == 'linux' and extra != 'extra-5-cufem-cu12' and extra == 'extra-5-cufem-cu13'",
+    "python_full_version < '3.15' and sys_platform != 'linux' and extra != 'extra-5-cufem-cu12' and extra == 'extra-5-cufem-cu13'",
+    "python_full_version >= '3.15' and extra == 'extra-5-cufem-cu12' and extra != 'extra-5-cufem-cu13'",
+    "python_full_version < '3.15' and extra == 'extra-5-cufem-cu12' and extra != 'extra-5-cufem-cu13'",
+    "python_full_version >= '3.15' and extra != 'extra-5-cufem-cu12' and extra != 'extra-5-cufem-cu13'",
+    "python_full_version < '3.15' and extra != 'extra-5-cufem-cu12' and extra != 'extra-5-cufem-cu13'",
 ]
 conflicts = [[
-    { package = "cufc", extra = "cu12" },
-    { package = "cufc", extra = "cu13" },
+    { package = "cufem", extra = "cu12" },
+    { package = "cufem", extra = "cu13" },
 ]]
 
 [[package]]
@@ -172,8 +172,8 @@ wheels = [
 
 [package.optional-dependencies]
 all = [
-    { name = "cuda-toolkit", version = "13.5.1", source = { registry = "https://pypi.org/simple" }, extra = ["cufile"], marker = "(sys_platform == 'linux' and extra == 'extra-4-cufc-cu13') or (extra == 'extra-4-cufc-cu12' and extra == 'extra-4-cufc-cu13')" },
-    { name = "cuda-toolkit", version = "13.5.1", source = { registry = "https://pypi.org/simple" }, extra = ["nvfatbin", "nvjitlink", "nvrtc", "nvvm"], marker = "extra == 'extra-4-cufc-cu13'" },
+    { name = "cuda-toolkit", version = "13.5.1", source = { registry = "https://pypi.org/simple" }, extra = ["cufile"], marker = "(sys_platform == 'linux' and extra == 'extra-5-cufem-cu13') or (extra == 'extra-5-cufem-cu12' and extra == 'extra-5-cufem-cu13')" },
+    { name = "cuda-toolkit", version = "13.5.1", source = { registry = "https://pypi.org/simple" }, extra = ["nvfatbin", "nvjitlink", "nvrtc", "nvvm"], marker = "extra == 'extra-5-cufem-cu13'" },
     { name = "nvidia-cudla", marker = "platform_machine == 'aarch64' and sys_platform == 'linux'" },
 ]
 
@@ -214,11 +214,11 @@ wheels = [
 
 [package.optional-dependencies]
 cu12 = [
-    { name = "cuda-bindings", version = "12.9.11", source = { registry = "https://pypi.org/simple" }, extra = ["all"], marker = "extra == 'extra-4-cufc-cu12'" },
+    { name = "cuda-bindings", version = "12.9.11", source = { registry = "https://pypi.org/simple" }, extra = ["all"], marker = "extra == 'extra-5-cufem-cu12'" },
     { name = "cuda-toolkit", version = "12.9.2.0", source = { registry = "https://pypi.org/simple" } },
 ]
 cu13 = [
-    { name = "cuda-bindings", version = "13.5.1", source = { registry = "https://pypi.org/simple" }, extra = ["all"], marker = "extra == 'extra-4-cufc-cu13'" },
+    { name = "cuda-bindings", version = "13.5.1", source = { registry = "https://pypi.org/simple" }, extra = ["all"], marker = "extra == 'extra-5-cufem-cu13'" },
     { name = "cuda-toolkit", version = "13.5.1", source = { registry = "https://pypi.org/simple" } },
 ]
 
@@ -274,7 +274,7 @@ nvvm = [
 ]
 
 [[package]]
-name = "cufc"
+name = "cufem"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
@@ -285,10 +285,10 @@ dependencies = [
 
 [package.optional-dependencies]
 cu12 = [
-    { name = "cuda-core", extra = ["cu12"], marker = "extra == 'extra-4-cufc-cu12'" },
+    { name = "cuda-core", extra = ["cu12"], marker = "extra == 'extra-5-cufem-cu12'" },
 ]
 cu13 = [
-    { name = "cuda-core", extra = ["cu13"], marker = "extra == 'extra-4-cufc-cu13'" },
+    { name = "cuda-core", extra = ["cu13"], marker = "extra == 'extra-5-cufem-cu13'" },
 ]
 
 [package.dev-dependencies]

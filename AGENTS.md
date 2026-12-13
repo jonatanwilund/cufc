@@ -1,0 +1,84 @@
+# AGENTS.md — Guidelines for AI Agents Working on `cufem`
+
+This repository contains **`cufem`** (CUDA Finite Element Method), a GPU-resident, matrix-free finite element library powered by its internal CUDA Form Compiler (**`cufem.cufc`**).
+
+---
+
+## 1. Architecture & Codebase Invariants
+
+- **Strict acyclic layering**:
+  ```text
+  cufem.cufc (pure UFL -> CUDA compiler: frontend, ir, optimize, codegen, jit)
+     ▲
+  cufem.runtime (MeshGPU, MatrixFreeOperator, BoundOperator, CapturedOperatorGraph)
+     ▲
+  cufem.profiling (telemetry, nvtx, autotune)
+     ▲
+  cufem.petsc (MatShell, BlockMatShell, SNESProblem, TSProblem, BlockJacobiPC, PMultigrid, DistributedMatShell)
+     ▲
+  cufem.dolfinx (optional adapter layer)
+  ```
+  - **`cufem.cufc` MUST have zero upward imports** from `cufem.runtime`, `cufem.profiling`, `cufem.petsc`, or adapters.
+- **Keep the codebase lean**: Do not add legacy aliases, compatibility shims, or unused fallback paths unless explicitly requested.
+- **GPU-resident contract**:
+  - Never call `vec.getArray()` or trigger hidden host–device copies on PETSc `KSP`/`SNES`/`TS` hot paths; use zero-copy `VECCUDA` handles (`getCUDAHandle("r"|"w"|"rw")`) and align kernel launches with PETSc's active CUDA stream.
+  - Inside PETSc `TS` callbacks (e.g., `post_step`), always use read-only `"r"` handles for inspection so `TSBDF` does not see spurious vector-state increments and restart its history.
+- **Register-pressure discipline**:
+  - Target `0 B` local-memory register spills (`CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == 0`, noting NVIDIA's fixed 40 B `libdevice` stack frame for FP64 `sin`/`cos`/`tan`).
+
+---
+
+## 2. Environment & `uv` Workflow
+
+- Run Python tools through `uv run ...` (it uses inexact syncing by default, so locally installed `petsc4py` is preserved).
+- **Pass `--inexact` when running `uv sync`**: unlike `uv run`, `uv sync` defaults to `--exact` and will uninstall the locally built CUDA-enabled `petsc4py` wheel from `.venv`. Always use:
+  ```bash
+  uv sync --extra cu12 --inexact   # or --extra cu13 on CUDA 13 systems
+  ```
+- Disk cache path is configured via `CUFEM_CACHE_DIR` (defaults to `$XDG_CACHE_HOME/cufem` or `~/.cache/cufem`).
+
+---
+
+## 3. Verification Checklist (Required Before Committing)
+
+1. **Lint & format**:
+   ```bash
+   uv run ruff check src tests benchmarks examples
+   ```
+2. **Static type checking** (`disallow_untyped_defs = true`):
+   ```bash
+   uv run mypy src
+   ```
+3. **Automated tests**:
+   ```bash
+   uv run pytest -q
+   ```
+   - Use `uv run pytest -q -m "not problem"` only for fast inner-loop iteration; always run the full suite (including `tests/problems/`) before committing.
+   - Add targeted unit and GPU correctness tests for every new feature or bug fix.
+4. **GPU memory & race safety** (required whenever editing CUDA codegen in `src/cufem/cufc/codegen/`, runtime GPU memory/launch logic, or PETSc CUDA interop):
+   ```bash
+   compute-sanitizer --tool memcheck --report-api-errors no --error-exitcode 1 \
+     uv run pytest -q <affected-test-file>
+   ```
+   - Also run `--tool racecheck` when modifying `__shared__` memory layouts, barriers, or block reductions.
+   - Keep `--report-api-errors no` so benign UCX/MPI startup probes do not cause false positives.
+
+---
+
+## 4. Documentation Updates
+
+Whenever code changes alter public APIs, CLI flags, supported UFL/FEM features, kernel strategies, package layout, or test suites, update the relevant documentation in the same change before committing:
+
+- `README.md` — key features, installation, quickstart snippets, example commands.
+- `docs/architecture.md` — pipeline stages, package tree, architectural decisions, implementation status & test counts.
+- `docs/petsc_matshell.md` — PETSc wrappers, BC handling, preconditioners, `TS`/`SNES` usage.
+- `docs/testing_and_profiling.md` — test suites, telemetry, auto-tuner behavior.
+- `docs/cuda.md`, `docs/ufl.md`, `docs/profiling.md` — when kernel strategies, UFL lowering, or profiling workflows change.
+
+---
+
+## 5. Versioning & Git Hygiene
+
+- **Bump package version where applicable**: Before committing user-facing features, breaking API/structural changes, or bug fixes, update `version` in `pyproject.toml` following SemVer (`0.minor.0` for new features or breaking changes while `0.x`, `0.minor.patch` for fixes/tweaks) and refresh `uv.lock` (`uv sync --extra cu12 --inexact` or `uv lock`) so the lockfile stays consistent. Skip bumping for purely internal doc/chore edits unless releasing.
+- **Use `git mv`** when relocating files so git preserves rename history.
+- **Respect `.gitignore`**: Never force-add (`git add -f`) or commit ignored local scratch/experiment files.

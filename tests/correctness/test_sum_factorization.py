@@ -11,8 +11,8 @@ import numpy.typing as npt
 import pytest
 import ufl
 
-from cufc import CompileOptions, ExecutionStrategy, MeshGPU, compile_form
-from cufc.frontend import build_quadrature_rule, tabulate_element
+from cufem import CompileOptions, ExecutionStrategy, MeshGPU, compile_form
+from cufem.cufc.frontend import build_quadrature_rule, tabulate_element
 from tests.correctness.test_simplex_mvp import _unit_square_quads
 
 
@@ -390,7 +390,7 @@ def test_curved_quadratic_isoparametric_hex(tmp_path: Path) -> None:
 def test_3d_hex_q3_mms_convergence_petsc_cg(tmp_path: Path) -> None:
     """Verify optimal O(h^(p+1)) = O(h^4) convergence on 3D Q3 hex Poisson via PETSc MatShell."""
     PETSc = pytest.importorskip("petsc4py.PETSc")
-    from cufc.petsc import CufcMatShell
+    from cufem.petsc import MatShell
 
     degree = 3
     ct = basix.CellType.hexahedron
@@ -429,7 +429,7 @@ def test_3d_hex_q3_mms_convergence_petsc_cg(tmp_path: Path) -> None:
 
         with (
             MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc_dofs) as mesh,
-            CufcMatShell(a, mesh, compile_options=opts) as shell,
+            MatShell(a, mesh, compile_options=opts) as shell,
         ):
             # Assemble RHS on GPU via cufc residual kernel!
             b_np = op_rhs.apply_numpy(mesh, coeff_arrays={0: f_nodal})

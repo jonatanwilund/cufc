@@ -68,14 +68,14 @@ No single thread-to-cell mapping is optimal for every cell type, degree, and PDE
 2. **Hardware `atomicAdd` for CG + Non-Atomic Scatter for DG**: Preserves mesh locality (Hilbert/Morton ordering) without graph-coloring overhead; DG test spaces emit direct stores.
 3. **Strategy-Matched Coalesced Dofmaps**: `MeshGPU` lazily uploads SoA dofmaps for `ONE_THREAD_PER_CELL` and AoS dofmaps for cooperative/sum-factorized kernels.
 4. **Bank-Conflict Padding**: Automatically pads even inner shared-memory dimensions by `+1` (`s[m1][m1 + 1]`).
-5. **CUDA Streams & CUDA Graphs**: All launches accept a `cuda.core.Stream` matching PETSc's stream; `CapturedOperatorGraph` ([cuda_graph.py](../src/cufc/runtime/cuda_graph.py)) captures multi-stage (`dx` + `ds` + BC) operators for single-launch CUDA Graph replay.
+5. **CUDA Streams & CUDA Graphs**: All launches accept a `cuda.core.Stream` matching PETSc's stream; `CapturedOperatorGraph` ([cuda_graph.py](../src/cufem/runtime/cuda_graph.py)) captures multi-stage (`dx` + `ds` + BC) operators for single-launch CUDA Graph replay.
 6. **Non-Affine & Curved Geometry**: Both `kernel_tensor.py` (1D-factorized isoparametric geometry) and `kernel_simplex.py` / `cuda_emitter.py` (unrolled per-qpoint Jacobians) handle arbitrary distorted/curved elements cleanly.
 
 ---
 
 ## 6. Python-to-CUDA JIT Stack
 
-`cufc` uses NVIDIA's official **`cuda.core` + `cuda.bindings`** stack ([nvrtc_backend.py](../src/cufc/jit/nvrtc_backend.py)):
+`cufem.cufc` uses NVIDIA's official **`cuda.core` + `cuda.bindings`** stack ([nvrtc_backend.py](../src/cufem/cufc/jit/nvrtc_backend.py)):
 - Emits zero-dependency CUDA C++ compiled in-process via NVRTC (supports both CUDA 12 via `uv sync --extra cu12` and CUDA 13 via `uv sync --extra cu13`).
-- Caches compiled cubins atomically on disk under `$CUFC_CACHE_DIR` (default `~/.cache/cufc`).
+- Caches compiled cubins atomically on disk under `$CUFEM_CACHE_DIR` (default `~/.cache/cufem`).
 - Exposes exact driver attributes (`NUM_REGS`, `LOCAL_SIZE_BYTES`, `SHARED_SIZE_BYTES`, occupancy) immediately after compilation.

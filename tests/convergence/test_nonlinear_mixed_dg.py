@@ -13,8 +13,8 @@ import ufl
 
 PETSc = pytest.importorskip("petsc4py.PETSc")
 
-from cufc import CompileOptions, MeshGPU, compile_form  # noqa: E402
-from cufc.petsc import CufcBlockMatShell, CufcMatShell, CufcSNESProblem  # noqa: E402
+from cufem import CompileOptions, MeshGPU, compile_form  # noqa: E402
+from cufem.petsc import BlockMatShell, MatShell, SNESProblem  # noqa: E402
 from tests.correctness.test_petsc_matshell import _boundary_dofs_box  # noqa: E402
 from tests.correctness.test_simplex_mvp import (  # noqa: E402
     _build_lagrange_dofmap,
@@ -49,7 +49,7 @@ def _extract_mesh_facets(
     return np.array(ext_list, dtype=np.int32), np.array(int_list, dtype=np.int32)
 
 
-def _check_taylor_order2(prob: CufcSNESProblem, u0_np: np.ndarray, du_np: np.ndarray) -> float:
+def _check_taylor_order2(prob: SNESProblem, u0_np: np.ndarray, du_np: np.ndarray) -> float:
     """Verify ||F(u + h du) - F(u) - h J(u) du|| = O(h^2) on GPU."""
     u0 = prob.create_vec()
     uh = prob.create_vec()
@@ -104,7 +104,7 @@ def test_nonlinear_plaplacian_taylor_and_snes_solve(tmp_path: Path) -> None:
 
     with (
         MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc_dofs) as mesh,
-        CufcSNESProblem(
+        SNESProblem(
             F, u, mesh, g_bc=g_bc, constants=[0.5], compile_options=opts
         ) as prob,
     ):
@@ -178,7 +178,7 @@ def test_3d_neohookean_hyperelasticity_taylor(tmp_path: Path) -> None:
     opts = CompileOptions(cache_dir=tmp_path)
     with (
         MeshGPU(coords, coord_dm, dofmap, num_dofs=n_scalar, block_size=bs) as mesh,
-        CufcSNESProblem(
+        SNESProblem(
             F_res, u, mesh, constants=[1.2, 2.5], compile_options=opts, warn_on_spills=False
         ) as prob,
     ):
@@ -220,7 +220,7 @@ def test_taylor_hood_stokes_matnest(tmp_path: Path) -> None:
     with (
         MeshGPU(coords, coord_dm, dm_u, num_dofs=n_u_scalar, block_size=2, bc_dofs=bc_u) as mesh_u,
         MeshGPU(coords, coord_dm, dm_p, num_dofs=n_p, block_size=1) as mesh_p,
-        CufcBlockMatShell(a, [mesh_u, mesh_p], compile_options=opts) as blk,
+        BlockMatShell(a, [mesh_u, mesh_p], compile_options=opts) as blk,
     ):
         assert blk.sub_shells[0][0] is not None
         assert blk.sub_shells[0][1] is not None
@@ -317,7 +317,7 @@ def test_robin_exterior_facet_and_sipg_dg_poisson(tmp_path: Path) -> None:
 
     with (
         MeshGPU(coords, coord_dm, dg_dm, num_dofs=n_dg_dofs) as mesh_dg,
-        CufcMatShell(
+        MatShell(
             a_sipg,
             mesh_dg,
             constants=[gamma_val],

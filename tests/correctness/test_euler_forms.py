@@ -9,9 +9,9 @@ import numpy as np
 import pytest
 import ufl
 
-from cufc import CompileOptions, ExecutionStrategy, MeshGPU, compile_form
-from cufc.jit.nvrtc_backend import from_device, to_device
-from cufc.petsc import CufcMatShell, CufcSNESProblem
+from cufem import CompileOptions, ExecutionStrategy, MeshGPU, compile_form
+from cufem.cufc.jit.nvrtc_backend import from_device, to_device
+from cufem.petsc import MatShell, SNESProblem
 from tests.correctness.test_simplex_mvp import _unit_square_quads, _unit_square_triangles
 from tests.correctness.test_sum_factorization import _build_element_dofmap
 
@@ -221,7 +221,7 @@ def test_bound_operator_matches_apply_device(tmp_path: Path) -> None:
 @pytest.mark.skipif(not _has_petsc_cuda(), reason="CUDA-enabled petsc4py unavailable")
 @pytest.mark.parametrize("cell_name", ["triangle", "quadrilateral"])
 def test_block_diagonal_and_block_jacobi_pc(cell_name: str, tmp_path: Path) -> None:
-    """mode='block_diagonal' matches exact column probing and CufcBlockJacobiPC solves cleanly."""
+    """mode='block_diagonal' matches exact column probing and BlockJacobiPC solves cleanly."""
     from petsc4py import PETSc  # type: ignore[import-untyped]
 
     coords, cells = (
@@ -251,7 +251,7 @@ def test_block_diagonal_and_block_jacobi_pc(cell_name: str, tmp_path: Path) -> N
                 col = op_act.apply_numpy(mesh, e)
                 np.testing.assert_allclose(blocks[i, :, c], col[i * 2 : i * 2 + 2], atol=1e-12)
 
-        with CufcMatShell(a, mesh, compile_options=opts) as sh:
+        with MatShell(a, mesh, compile_options=opts) as sh:
             x, b = sh.create_vecs()
             sol = x.duplicate()
             rng = np.random.default_rng(23)
@@ -276,7 +276,7 @@ def test_block_diagonal_and_block_jacobi_pc(cell_name: str, tmp_path: Path) -> N
 
 @pytest.mark.skipif(not _has_petsc_cuda(), reason="CUDA-enabled petsc4py unavailable")
 def test_snes_state_invalidation_refreshes_pc_diagonal(tmp_path: Path) -> None:
-    """CufcSNESProblem bumps Mat state on Newton/coeff/const updates so PCJACOBI refreshes."""
+    """SNESProblem bumps Mat state on Newton/coeff/const updates so PCJACOBI refreshes."""
     from petsc4py import PETSc  # type: ignore[import-untyped]
 
     coords, cells = _unit_square_triangles(4, 4)
@@ -303,7 +303,7 @@ def test_snes_state_invalidation_refreshes_pc_diagonal(tmp_path: Path) -> None:
     opts = CompileOptions(cache_dir=tmp_path / "cache")
     with (
         MeshGPU(coords, cells, cells, bc_dofs=bc_dofs) as mesh,
-        CufcSNESProblem(
+        SNESProblem(
             F,
             u,
             mesh,

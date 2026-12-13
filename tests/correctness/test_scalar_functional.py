@@ -11,7 +11,7 @@ import numpy.typing as npt
 import pytest
 import ufl
 
-from cufc import (
+from cufem import (
     CompileOptions,
     ExecutionStrategy,
     MeshGPU,
@@ -19,7 +19,7 @@ from cufc import (
     benchmark_operator,
     compile_form,
 )
-from cufc.jit.nvrtc_backend import from_device, to_device
+from cufem.cufc.jit.nvrtc_backend import from_device, to_device
 from tests.correctness.test_euler_forms import _exterior_facets
 from tests.correctness.test_simplex_mvp import (
     _unit_cube_tets,

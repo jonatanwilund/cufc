@@ -1,4 +1,4 @@
-"""Pure-CPU unit and numerical-correctness tests for cufc.ir and cufc.optimize."""
+"""Pure-CPU unit and numerical-correctness tests for cufem.cufc.ir and cufem.cufc.optimize."""
 
 from __future__ import annotations
 
@@ -11,9 +11,9 @@ import numpy as np
 import pytest
 import ufl
 
-from cufc.frontend import analyze_form, prepare_jacobian_action_form
-from cufc.ir import DependencyKind, OpKind, ScalarGraph, lower_integral_to_ir
-from cufc.optimize import (
+from cufem.cufc.frontend import analyze_form, prepare_jacobian_action_form
+from cufem.cufc.ir import DependencyKind, OpKind, ScalarGraph, lower_integral_to_ir
+from cufem.cufc.optimize import (
     DofmapLayout,
     ExecutionStrategy,
     schedule_graph,

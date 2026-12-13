@@ -1,4 +1,4 @@
-"""GPU-resident PETSc TS (CufcTSProblem) correctness, convergence & IMEX tests."""
+"""GPU-resident PETSc TS (TSProblem) correctness, convergence & IMEX tests."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 import ufl
 
-from cufc import CompileOptions, MeshGPU
-from cufc.petsc import CufcTSProblem
+from cufem import CompileOptions, MeshGPU
+from cufem.petsc import TSProblem
 from tests.correctness.test_euler_forms import _extract_ext_and_int_facets, _has_petsc_cuda
 from tests.correctness.test_simplex_mvp import _unit_square_triangles
 
@@ -48,7 +48,7 @@ def _rect_mesh(
 
 
 def test_ts_nonlinear_dae_ijacobian_taylor_and_block_diagonal(tmp_path: Path) -> None:
-    """Exact shifted IJacobian Taylor check & multi-vector (u, u_dot) CufcBlockJacobiPC."""
+    """Exact shifted IJacobian Taylor check & multi-vector (u, u_dot) BlockJacobiPC."""
     from petsc4py import PETSc  # type: ignore[import-untyped]
 
     coords, cells = _unit_square_triangles(4, 3)
@@ -79,7 +79,7 @@ def test_ts_nonlinear_dae_ijacobian_taylor_and_block_diagonal(tmp_path: Path) ->
     opts = CompileOptions(cache_dir=tmp_path / "cache")
     with MeshGPU(coords, cells, cells, block_size=2) as mesh:
         mesh.set_exterior_facets(ext_f)
-        with CufcTSProblem(
+        with TSProblem(
             F,
             u,
             udot,
@@ -134,7 +134,7 @@ def test_ts_nonlinear_dae_ijacobian_taylor_and_block_diagonal(tmp_path: Path) ->
                     assert errs[0] / errs[1] > 3.8
                     assert errs[1] / errs[2] > 3.8
 
-                    # 2. Verify scalar diagonal & CufcBlockJacobiPC inverse refresh for each shift
+                    # 2. Verify scalar diagonal & BlockJacobiPC inverse refresh for each shift
                     prob.jac_mat.getDiagonal(diag_v)
                     diag_np = diag_v.getArray(readonly=True).copy()
                     pc.setUp()
@@ -223,7 +223,7 @@ def test_ts_heat_equation_integrators_and_temporal_order(
     opts = CompileOptions(cache_dir=tmp_path / "cache")
     with (
         MeshGPU(coords, cells, cells, bc_dofs=bc_dofs) as mesh,
-        CufcTSProblem(
+        TSProblem(
             F,
             u,
             udot,
@@ -265,7 +265,7 @@ def test_ts_heat_equation_integrators_and_temporal_order(
         errs_t: list[float] = []
         with MeshGPU(coords, cells, cells) as mesh_n:
             for dt_val in (0.05, 0.025, 0.0125):
-                with CufcTSProblem(
+                with TSProblem(
                     F_ode,
                     u,
                     udot,
@@ -322,7 +322,7 @@ def test_ts_imex_split_arkimex(tmp_path: Path) -> None:
     opts = CompileOptions(cache_dir=tmp_path / "cache")
     with (
         MeshGPU(coords, cells, dg0_dm, num_dofs=n_cells) as mesh,
-        CufcTSProblem(
+        TSProblem(
             F_imp,
             u,
             udot,
@@ -354,7 +354,7 @@ def test_ts_imex_split_arkimex(tmp_path: Path) -> None:
 
 
 def test_ts_coupled_weak_euler_bdf2_and_bjacobi(tmp_path: Path) -> None:
-    """End-to-end 2D weak-BC Euler Sod shock-tube driven by CufcTSProblem + CufcBlockJacobiPC."""
+    """End-to-end 2D weak-BC Euler Sod shock-tube driven by TSProblem + BlockJacobiPC."""
     from petsc4py import PETSc  # type: ignore[import-untyped]
 
     gamma = 1.4
@@ -417,7 +417,7 @@ def test_ts_coupled_weak_euler_bdf2_and_bjacobi(tmp_path: Path) -> None:
     opts = CompileOptions(cache_dir=tmp_path / "cache")
     with MeshGPU(coords, cells, cells, block_size=4) as mesh:
         mesh.set_exterior_facets(ext_f)
-        with CufcTSProblem(
+        with TSProblem(
             F_euler,
             U,
             U_dot,
@@ -465,7 +465,7 @@ def test_ts_coupled_weak_euler_bdf2_and_bjacobi(tmp_path: Path) -> None:
 
 @pytest.mark.gpu
 def test_ts_autotune_multi_integral_quad_and_cache(tmp_path: Path) -> None:
-    """CufcTSProblem(autotune=True) tunes multi-integral Q1 forms with DG0 coeffs & caches."""
+    """TSProblem(autotune=True) tunes multi-integral Q1 forms with DG0 coeffs & caches."""
     PETSc = pytest.importorskip("petsc4py.PETSc")
 
     nx, ny = 8, 4
@@ -525,7 +525,7 @@ def test_ts_autotune_multi_integral_quad_and_cache(tmp_path: Path) -> None:
         mesh.set_exterior_facets(ext_facets)
 
         # First call tunes and caches both ifunction and ijac_action
-        with CufcTSProblem(
+        with TSProblem(
             F_euler,
             U,
             U_dot,
@@ -556,7 +556,7 @@ def test_ts_autotune_multi_integral_quad_and_cache(tmp_path: Path) -> None:
                 u_vec.destroy()
 
         # Second call hits disk autotune cache immediately and matches baseline numerics
-        with CufcTSProblem(
+        with TSProblem(
             F_euler,
             U,
             U_dot,
@@ -582,7 +582,7 @@ def test_ts_autotune_multi_integral_quad_and_cache(tmp_path: Path) -> None:
             finally:
                 u_vec.destroy()
 
-        with CufcTSProblem(
+        with TSProblem(
             F_euler,
             U,
             U_dot,

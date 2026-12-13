@@ -14,8 +14,8 @@ import ufl
 
 PETSc = pytest.importorskip("petsc4py.PETSc")
 
-from cufc import CompileOptions, MeshGPU  # noqa: E402
-from cufc.petsc import CufcMatShell, create_cuda_vec  # noqa: E402
+from cufem import CompileOptions, MeshGPU  # noqa: E402
+from cufem.petsc import MatShell, create_cuda_vec  # noqa: E402
 from tests.correctness.test_simplex_mvp import (  # noqa: E402
     _assemble_scalar_reference,
     _build_lagrange_dofmap,
@@ -55,7 +55,7 @@ def test_matshell_materialize_multadd_and_diagonal(tmp_path: Path) -> None:
 
     with (
         MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc_dofs) as mesh,
-        CufcMatShell(
+        MatShell(
             a,
             mesh,
             coeff_arrays={0: kappa_vec},
@@ -142,7 +142,7 @@ def test_gpu_resident_cg_solve_with_inhomogeneous_dirichlet_lifting(
     opts = CompileOptions(cache_dir=tmp_path)
     with (
         MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc_dofs) as mesh,
-        CufcMatShell(a, mesh, compile_options=opts) as shell,
+        MatShell(a, mesh, compile_options=opts) as shell,
     ):
         A_ref = _assemble_scalar_reference(
             coords,
@@ -214,7 +214,7 @@ def test_nonsymmetric_gmres_and_transpose(tmp_path: Path) -> None:
     opts = CompileOptions(cache_dir=tmp_path)
     with (
         MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc_dofs) as mesh,
-        CufcMatShell(a, mesh, compile_options=opts) as shell,
+        MatShell(a, mesh, compile_options=opts) as shell,
     ):
         x_gpu, y_gpu = shell.create_vecs()
         z_gpu = create_cuda_vec(n_dofs)
@@ -263,8 +263,8 @@ from pathlib import Path
 import petsc4py
 petsc4py.init(["test", "-log_view"])
 from petsc4py import PETSc
-from cufc import CompileOptions, MeshGPU
-from cufc.petsc import CufcMatShell
+from cufem import CompileOptions, MeshGPU
+from cufem.petsc import MatShell
 from tests.correctness.test_simplex_mvp import _build_lagrange_dofmap, _unit_square_triangles
 
 coords, coord_dm = _unit_square_triangles(6, 6)
@@ -282,7 +282,7 @@ u, v = ufl.TrialFunction(V), ufl.TestFunction(V)
 a = ufl.inner(ufl.grad(u), ufl.grad(v)) * ufl.dx
 
 with MeshGPU(coords, coord_dm, dofmap, num_dofs=n_dofs, bc_dofs=bc) as mesh, \\
-     CufcMatShell(a, mesh, compile_options=CompileOptions(cache_dir=Path("{tmp_path}"))) as shell:
+     MatShell(a, mesh, compile_options=CompileOptions(cache_dir=Path("{tmp_path}"))) as shell:
     x, b = shell.create_vecs()
     b.set(1.0)
     x.set(0.0)

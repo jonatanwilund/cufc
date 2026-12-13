@@ -11,8 +11,8 @@ import ufl
 
 PETSc = pytest.importorskip("petsc4py.PETSc")
 
-from cufc import CompileOptions, MeshGPU, compile_form  # noqa: E402
-from cufc.petsc import CufcMatShell, CufcPMultigrid  # noqa: E402
+from cufem import CompileOptions, MeshGPU, compile_form  # noqa: E402
+from cufem.petsc import MatShell, PMultigrid  # noqa: E402
 from tests.problems._helpers import (  # noqa: E402
     assert_zero_spills,
     box_mesh,
@@ -71,7 +71,7 @@ def _u_exact_3d(pts: np.ndarray) -> np.ndarray:
 @pytest.mark.petsc
 @pytest.mark.problem
 def test_problem_3d_tet_linear_elasticity_block_jacobi_mms(tmp_path: Path) -> None:
-    """3D P1 tetrahedral linear elasticity solved with CG + CufcBlockJacobiPC."""
+    """3D P1 tetrahedral linear elasticity solved with CG + BlockJacobiPC."""
     skip_unless_float64()
 
     a, L, el = _elasticity_forms("tetrahedron", degree=1)
@@ -94,7 +94,7 @@ def test_problem_3d_tet_linear_elasticity_block_jacobi_mms(tmp_path: Path) -> No
             MeshGPU(
                 coords, cells, dofmap, num_dofs=dof_coords.shape[0], block_size=3, bc_dofs=bc_dofs
             ) as mesh,
-            CufcMatShell(a, mesh, compile_options=opts, warn_on_spills=False) as shell,
+            MatShell(a, mesh, compile_options=opts, warn_on_spills=False) as shell,
         ):
             x_vec, b_vec = shell.create_vecs()
             ksp = PETSc.KSP().create(comm=PETSc.COMM_SELF)
@@ -157,7 +157,7 @@ def test_problem_3d_hex_q2_linear_elasticity_pmultigrid_mms(tmp_path: Path) -> N
         with (
             MeshGPU(coords, cells, dm1, num_dofs=dc1.shape[0], block_size=3, bc_dofs=bc1) as m1,
             MeshGPU(coords, cells, dm2, num_dofs=dc2.shape[0], block_size=3, bc_dofs=bc2) as m2,
-            CufcPMultigrid(
+            PMultigrid(
                 [(a1, m1, el1), (a2, m2, el2)],
                 smoother_its=3,
                 compile_options=opts,

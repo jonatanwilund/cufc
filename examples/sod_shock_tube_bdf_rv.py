@@ -1,7 +1,7 @@
 """2D Compressible Euler Sod Shock-Tube with GPU PETSc TS + Residual-Based Artificial Viscosity.
 
 Solves Part III (Problem 3.2 & Optional Problem 3.5) of the Applied CFD project on
-Omega = (0, 1) x (0, 0.2) 100% on the GPU using cufc + PETSc matrix-free TS (CufcTSProblem):
+Omega = (0, 1) x (0, 0.2) 100% on the GPU using cufc + PETSc matrix-free TS (TSProblem):
 
     dU/dt + div(F(U)) = 0,   U = (rho, rho*u, rho*v, E)^T,   gamma = 1.4
 
@@ -34,10 +34,10 @@ import numpy.typing as npt
 import ufl
 from petsc4py import PETSc  # type: ignore[import-untyped]
 
-from cufc import MeshGPU, compile_cuda_kernel, compile_form
-from cufc.jit.nvrtc_backend import from_device, to_device
-from cufc.petsc import CufcTSProblem
-from cufc.petsc.vec_interop import get_petsc_stream, petsc_vec_buffer
+from cufem import MeshGPU, compile_cuda_kernel, compile_form
+from cufem.cufc.jit.nvrtc_backend import from_device, to_device
+from cufem.petsc import TSProblem
+from cufem.petsc.vec_interop import get_petsc_stream, petsc_vec_buffer
 
 GAMMA = 1.4
 
@@ -764,7 +764,7 @@ def run_sod_simulation(
             for layout in {op_total_mass.dofmap_layout, op_total_energy.dofmap_layout}
         }
 
-        with CufcTSProblem(
+        with TSProblem(
             ifunction_form,
             U,
             U_dot,

@@ -12,8 +12,8 @@ import ufl
 
 PETSc = pytest.importorskip("petsc4py.PETSc")
 
-from cufc import CompileOptions, MeshGPU, compile_form  # noqa: E402
-from cufc.petsc import CufcTSProblem  # noqa: E402
+from cufem import CompileOptions, MeshGPU, compile_form  # noqa: E402
+from cufem.petsc import TSProblem  # noqa: E402
 from examples.sod_shock_tube_bdf_rv import (  # noqa: E402
     GAMMA,
     cons_to_prim,
@@ -108,7 +108,7 @@ def _run_sod_case(
         mass0 = float(np.dot(mass_weights, U0[:, 0]))
         energy0 = float(np.dot(mass_weights, U0[:, 3]))
 
-        with CufcTSProblem(
+        with TSProblem(
             F_euler,
             U,
             U_dot,

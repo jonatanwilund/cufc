@@ -12,8 +12,8 @@ import ufl
 
 PETSc = pytest.importorskip("petsc4py.PETSc")
 
-from cufc import CompileOptions, MeshGPU  # noqa: E402
-from cufc.petsc import CufcSNESProblem  # noqa: E402
+from cufem import CompileOptions, MeshGPU  # noqa: E402
+from cufem.petsc import SNESProblem  # noqa: E402
 from tests.problems._helpers import (  # noqa: E402
     assert_zero_spills,
     box_mesh,
@@ -98,7 +98,7 @@ def test_problem_3d_neohookean_hyperelasticity_snes_mms(
             MeshGPU(
                 coords, cells, dofmap, num_dofs=dof_coords.shape[0], block_size=3, bc_dofs=bc_dofs
             ) as mesh,
-            CufcSNESProblem(F_res, u, mesh, compile_options=opts, warn_on_spills=False) as prob,
+            SNESProblem(F_res, u, mesh, compile_options=opts, warn_on_spills=False) as prob,
         ):
             prob.snes.setType(PETSc.SNES.Type.NEWTONLS)
             prob.snes.setTolerances(rtol=1e-10, atol=1e-12, max_it=20)

@@ -12,8 +12,8 @@ import ufl
 
 PETSc = pytest.importorskip("petsc4py.PETSc")
 
-from cufc import CompileOptions, MeshGPU, compile_form  # noqa: E402
-from cufc.petsc import CufcMatShell  # noqa: E402
+from cufem import CompileOptions, MeshGPU, compile_form  # noqa: E402
+from cufem.petsc import MatShell  # noqa: E402
 from tests.problems._helpers import (  # noqa: E402
     assert_zero_spills,
     build_element_dofmap,
@@ -100,7 +100,7 @@ def test_problem_2d_sipg_dg_poisson_mms(
         with MeshGPU(coords, cells, dofmap, num_dofs=dof_coords.shape[0]) as mesh:
             mesh.set_exterior_facets(ext_f)
             mesh.set_interior_facets(int_f)
-            with CufcMatShell(
+            with MatShell(
                 a_sipg, mesh, constants=[gamma_val], compile_options=opts, warn_on_spills=False
             ) as shell:
                 assert_zero_spills(shell.action_op, shell.diagonal_op)

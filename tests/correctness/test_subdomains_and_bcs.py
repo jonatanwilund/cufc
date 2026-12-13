@@ -10,7 +10,7 @@ import numpy.typing as npt
 import pytest
 import ufl
 
-from cufc import (
+from cufem import (
     CapturedOperatorGraph,
     CompileOptions,
     ExecutionStrategy,
@@ -19,8 +19,8 @@ from cufc import (
     compile_cuda_kernel,
     compile_form,
 )
-from cufc.jit.nvrtc_backend import from_device, to_device
-from cufc.petsc import CufcBlockMatShell, CufcMatShell, CufcSNESProblem, CufcTSProblem
+from cufem.cufc.jit.nvrtc_backend import from_device, to_device
+from cufem.petsc import BlockMatShell, MatShell, SNESProblem, TSProblem
 from tests.correctness.test_euler_forms import _has_petsc_cuda
 from tests.correctness.test_scalar_functional import _interior_facets_2d, _rect_quads
 from tests.correctness.test_sum_factorization import _build_element_dofmap, _unit_cube_hexes
@@ -358,7 +358,7 @@ def test_mesh_bc_values_and_robin_neumann_dirichlet_ksp(tmp_path: Path) -> None:
         op_L = compile_form(L, mode="residual", compile_options=opts)
         b_np = op_L.apply_numpy(mesh)
 
-        with CufcMatShell(a, mesh, compile_options=opts) as shell:
+        with MatShell(a, mesh, compile_options=opts) as shell:
             x_vec, b_vec = shell.create_vecs()
             try:
                 b_vec.setArray(b_np)
@@ -446,8 +446,8 @@ def test_block_matshell_inhomogeneous_stokes_lift_rhs(tmp_path: Path) -> None:
     opts = CompileOptions(cache_dir=tmp_path / "cache")
     try:
         with (
-            CufcBlockMatShell(a, [mesh_v, mesh_p], compile_options=opts) as block_mat,
-            CufcMatShell(a_mp, mesh_p, compile_options=opts) as mp_shell,
+            BlockMatShell(a, [mesh_v, mesh_p], compile_options=opts) as block_mat,
+            MatShell(a_mp, mesh_p, compile_options=opts) as mp_shell,
         ):
             x_nest = block_mat.create_nest_vec()
             x_ex_nest = block_mat.create_nest_vec()
@@ -524,7 +524,7 @@ def test_block_matshell_inhomogeneous_stokes_lift_rhs(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(not _has_petsc_cuda(), reason="Requires CUDA-enabled petsc4py")
 def test_snes_mesh_bc_values_and_dynamic_update(tmp_path: Path) -> None:
-    """Verify CufcSNESProblem inherits mesh.d_bc_values and supports update_g_bc."""
+    """Verify SNESProblem inherits mesh.d_bc_values and supports update_g_bc."""
     from petsc4py import PETSc  # type: ignore[import-untyped]
 
     coords, cells = _rect_quads(6, 6)
@@ -555,7 +555,7 @@ def test_snes_mesh_bc_values_and_dynamic_update(tmp_path: Path) -> None:
     )
     opts = CompileOptions(cache_dir=tmp_path / "cache")
     try:
-        with CufcSNESProblem(F_form, u, mesh, compile_options=opts) as prob:
+        with SNESProblem(F_form, u, mesh, compile_options=opts) as prob:
             prob.snes.setTolerances(rtol=1e-11, atol=1e-12, max_it=20)
             prob.snes.getKSP().setType(PETSc.KSP.Type.CG)
             prob.snes.getKSP().getPC().setType(PETSc.PC.Type.JACOBI)
@@ -659,7 +659,7 @@ def test_ts_time_dependent_dirichlet_bcs_host_and_100pct_gpu(
     try:
         # CN is exact for quadratic-in-time u(t) = (1 + t^2)*(x + 2y)!
         kwargs = {"g_bc_fn": _host_fn} if mode == "host_fn" else {"bc_updater": _gpu_updater}
-        with CufcTSProblem(
+        with TSProblem(
             ifunc,
             u,
             u_dot,

@@ -15,11 +15,11 @@ import numpy as np
 import pytest
 import ufl
 
-from cufc import CapturedOperatorGraph, CompileOptions, MeshGPU, compile_form
-from cufc.jit.nvrtc_backend import from_device, to_device
-from cufc.petsc import (
-    CufcPMultigrid,
-    CufcPTransferMat,
+from cufem import CapturedOperatorGraph, CompileOptions, MeshGPU, compile_form
+from cufem.cufc.jit.nvrtc_backend import from_device, to_device
+from cufem.petsc import (
+    PMultigrid,
+    PTransferMat,
     create_cuda_vec,
     partition_cells_for_overlap,
 )
@@ -162,7 +162,7 @@ def test_p_transfer_exact_polynomial_and_adjoint(dim: int, with_bc: bool, tmp_pa
     with (
         MeshGPU(coords, cells, dm_c, bc_dofs=bc_c) as mesh_c,
         MeshGPU(coords, cells, dm_f, bc_dofs=bc_f) as mesh_f,
-        CufcPTransferMat(el_c, el_f, mesh_c, mesh_f, compile_options=opts) as transfer,
+        PTransferMat(el_c, el_f, mesh_c, mesh_f, compile_options=opts) as transfer,
     ):
         assert transfer.prolong_kernel.stats.local_size_bytes == 0
         assert transfer.restrict_kernel.stats.local_size_bytes == 0
@@ -233,7 +233,7 @@ def test_gpu_pmultigrid_pcmg_solve_2d_3levels(tmp_path: Path) -> None:
     opts = CompileOptions(cache_dir=tmp_path / "cache")
 
     try:
-        with CufcPMultigrid(levels, smoother_its=2, compile_options=opts) as pmg:
+        with PMultigrid(levels, smoother_its=2, compile_options=opts) as pmg:
             # Build exact fine-level RHS b = A_fine * u_exact (homogeneous BCs)
             u_exact_np = np.sin(np.pi * fine_pts[:, 0]) * np.sin(np.pi * fine_pts[:, 1])
             u_exact_np[fine_bc] = 0.0
@@ -310,7 +310,7 @@ def test_gpu_pmultigrid_pcmg_solve_3d_hex(tmp_path: Path) -> None:
     opts = CompileOptions(cache_dir=tmp_path / "cache")
 
     try:
-        with CufcPMultigrid(levels, smoother_its=2, compile_options=opts) as pmg:
+        with PMultigrid(levels, smoother_its=2, compile_options=opts) as pmg:
             u_exact_np = (
                 np.sin(np.pi * fine_pts[:, 0])
                 * np.sin(np.pi * fine_pts[:, 1])
@@ -402,8 +402,8 @@ def test_distributed_mpi_2ranks_overlap_solve(tmp_path: Path) -> None:
             import ufl
             from petsc4py import PETSc
 
-            from cufc import CompileOptions, MeshGPU
-            from cufc.petsc import CufcMatShell, DistributedCufcMatShell
+            from cufem import CompileOptions, MeshGPU
+            from cufem.petsc import MatShell, DistributedMatShell
             from tests.correctness.test_simplex_mvp import _unit_square_quads
             from tests.correctness.test_sum_factorization import _build_element_dofmap
 
@@ -485,7 +485,7 @@ def test_distributed_mpi_2ranks_overlap_solve(tmp_path: Path) -> None:
                 cache_dir = Path(sys.argv[1]) / f"rank{rank}"
                 opts = CompileOptions(cache_dir=cache_dir)
 
-                with DistributedCufcMatShell(
+                with DistributedMatShell(
                     a,
                     coords,
                     cells[my_cells],
@@ -509,7 +509,7 @@ def test_distributed_mpi_2ranks_overlap_solve(tmp_path: Path) -> None:
                     u_exact_orig[bc_global] = 0.0
 
                     with MeshGPU(coords, cells, dofmap, bc_dofs=bc_global) as serial_mesh:
-                        with CufcMatShell(a, serial_mesh, compile_options=opts) as ser_shell:
+                        with MatShell(a, serial_mesh, compile_options=opts) as ser_shell:
                             sx, sy = ser_shell.create_vecs()
                             sd = sx.duplicate()
                             sx.setArray(u_exact_orig)

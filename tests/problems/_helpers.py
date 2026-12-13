@@ -11,10 +11,10 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 
-from cufc.frontend import build_quadrature_rule, tabulate_element
-from cufc.ir.graph import OpKind
-from cufc.petsc.vec_interop import petsc_scalar_type
-from cufc.runtime.operator import MatrixFreeOperator
+from cufem.cufc.frontend import build_quadrature_rule, tabulate_element
+from cufem.cufc.ir.graph import OpKind
+from cufem.petsc.vec_interop import petsc_scalar_type
+from cufem.runtime.operator import MatrixFreeOperator
 
 
 def skip_unless_float64() -> None:

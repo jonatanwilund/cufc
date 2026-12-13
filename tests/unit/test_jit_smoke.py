@@ -10,8 +10,8 @@ import numpy as np
 import pytest
 import ufl
 
-import cufc
-from cufc.jit import (
+import cufem
+from cufem.cufc.jit import (
     CompileOptions,
     compile_cuda_kernel,
     from_device,
@@ -46,9 +46,24 @@ spilling_kernel(int n, const int* __restrict__ idx_arr, double* __restrict__ out
 
 
 def test_core_imports() -> None:
-    assert cufc.__version__
+    import cufem.cufc as cufc_pkg
+
+    assert cufem.__version__
+    assert hasattr(cufc_pkg, "analyze_form")
     assert hasattr(ufl, "action")
     assert hasattr(basix, "create_tp_element")
+
+
+def test_default_cache_dir_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from cufem.cufc.jit.nvrtc_backend import default_cache_dir
+
+    monkeypatch.delenv("CUFEM_CACHE_DIR", raising=False)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    assert default_cache_dir() == tmp_path / "cufem"
+
+    custom = tmp_path / "custom_cufem"
+    monkeypatch.setenv("CUFEM_CACHE_DIR", str(custom))
+    assert default_cache_dir() == custom
 
 
 @pytest.mark.gpu

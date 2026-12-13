@@ -12,8 +12,8 @@ import numpy.typing as npt
 import pytest
 import ufl
 
-from cufc import CompileOptions, MeshGPU, compile_form
-from cufc.frontend import build_quadrature_rule, tabulate_element
+from cufem import CompileOptions, MeshGPU, compile_form
+from cufem.cufc.frontend import build_quadrature_rule, tabulate_element
 
 
 def _unit_square_triangles(

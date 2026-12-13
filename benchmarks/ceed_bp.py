@@ -17,7 +17,7 @@ import numpy as np
 import numpy.typing as npt
 import ufl
 
-from cufc import MeshGPU, autotune_form, benchmark_operator, compile_form, get_device_info
+from cufem import MeshGPU, autotune_form, benchmark_operator, compile_form, get_device_info
 
 
 def _structured_hex_tp_mesh(

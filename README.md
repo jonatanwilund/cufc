@@ -1,23 +1,23 @@
-# cufc — CUDA Form Compiler
+# cufem — CUDA Finite Element Method (powered by `cufc`)
 
-**cufc** is a Python form compiler that translates [UFL](https://github.com/FEniCS/ufl) variational forms into register-aware, GPU-optimized CUDA kernels for matrix-free, GPU-resident finite element solves with **PETSc (`VECCUDA`)**.
+**cufem** is a GPU-resident, matrix-free finite element library powered by its internal CUDA Form Compiler (**`cufem.cufc`**), translating [UFL](https://github.com/FEniCS/ufl) variational forms into register-aware, GPU-optimized CUDA kernels for **PETSc (`VECCUDA`)**.
 
 ## Key Features
 
-- **Register-Aware UFL → CUDA Compilation**: Lowers UFL forms (linear `action`, `adjoint`, `residual`, `diagonal`, `block_diagonal`, rank-0 `scalar` functionals with GPU block reductions, exact `ufl.derivative` Jacobians, and multi-integral / subdomain-tagged `dx(tag)` + `ds(tag)` + `dS(tag)` forms) into fused, self-contained CUDA C++ kernels with `0 B` register spills.
+- **Register-Aware UFL → CUDA Compilation (`cufem.cufc`)**: Lowers UFL forms (linear `action`, `adjoint`, `residual`, `diagonal`, `block_diagonal`, rank-0 `scalar` functionals with GPU block reductions, exact `ufl.derivative` Jacobians, and multi-integral / subdomain-tagged `dx(tag)` + `ds(tag)` + `dS(tag)` forms) into fused, self-contained CUDA C++ kernels with `0 B` register spills.
 - **Multi-Strategy Code Generation**:
   - **Tensor-product cells (`quadrilateral`, `hexahedron`)**: Two-way sum factorization (`BLOCK_3D_SUMFACT`, `BLOCK_2D_ZSWEEP_SUMFACT` for $p=1\dots 7$ with bank-conflict padding and collocated GLL fast paths) **and** direct low-order kernels (`ONE_THREAD_PER_CELL`, sub-warp `WARP_PER_CELL`) automatically compared by an occupancy-, FLOP-, and barrier-aware cost model.
   - **Simplices (`triangle`, `tetrahedron`)**: Coalesced SoA `ONE_THREAD_PER_CELL`, sub-warp cooperative `WARP_PER_CELL` (`__syncwarp()`), and `BLOCK_PER_CELL_SIMPLEX`.
   - **Facet integrals (`ds`, `dS`)**: Weak boundary conditions, Lax–Friedrichs / slip-wall fluxes, and interior-penalty DG forms, including diagonal and $b \times b$ block-diagonal extraction.
-- **Empirical GPU Auto-Tuning & Disk Caching**: `autotune_form()` (and `CufcTSProblem(..., autotune=True)`) compiles and benchmarks eligible strategies and launch bounds on the target GPU, rejects spilling kernels, and caches the winning cubin + config on disk (`CUFC_CACHE_DIR`, default `~/.cache/cufc`).
-- **Full GPU-Resident PETSc Stack (`cufc.petsc`)**:
-  - `CufcMatShell` (linear `KSP` matvec, transpose, diagonal, GPU inhomogeneous `lift_rhs`)
-  - `CufcSNESProblem` (nonlinear Newton–Krylov `SNES` with dynamic GPU BC updates)
-  - `CufcTSProblem` (implicit & IMEX PETSc `TS`: `bdf`, `cn`, `beuler`, `rosw`, `arkimex`, `dirk`, plus 100% GPU-resident time-dependent Dirichlet BCs via `bc_updater` / `g_bc_fn`)
-  - `CufcBlockJacobiPC` (coupled nodal $b \times b$ block-diagonal preconditioner)
-  - `CufcBlockMatShell` (mixed-space `MatNest` / `PCFIELDSPLIT` with GPU `lift_rhs`)
-  - `CufcPMultigrid` (matrix-free $p$-multigrid with GPU prolongation/restriction)
-  - `DistributedCufcMatShell` (multi-GPU MPI ghost-scatter overlap) & `CapturedOperatorGraph` (CUDA Graphs)
+- **Empirical GPU Auto-Tuning & Disk Caching (`cufem.profiling`)**: `autotune_form()` (and `TSProblem(..., autotune=True)`) compiles and benchmarks eligible strategies and launch bounds on the target GPU, rejects spilling kernels, and caches the winning cubin + config on disk (`CUFEM_CACHE_DIR`, default `~/.cache/cufem`).
+- **Full GPU-Resident PETSc Stack (`cufem.petsc`)**:
+  - `MatShell` (linear `KSP` matvec, transpose, diagonal, GPU inhomogeneous `lift_rhs`)
+  - `SNESProblem` (nonlinear Newton–Krylov `SNES` with dynamic GPU BC updates)
+  - `TSProblem` (implicit & IMEX PETSc `TS`: `bdf`, `cn`, `beuler`, `rosw`, `arkimex`, `dirk`, plus 100% GPU-resident time-dependent Dirichlet BCs via `bc_updater` / `g_bc_fn`)
+  - `BlockJacobiPC` (coupled nodal $b \times b$ block-diagonal preconditioner)
+  - `BlockMatShell` (mixed-space `MatNest` / `PCFIELDSPLIT` with GPU `lift_rhs`)
+  - `PMultigrid` (matrix-free $p$-multigrid with GPU prolongation/restriction)
+  - `DistributedMatShell` (multi-GPU MPI ghost-scatter overlap) & `CapturedOperatorGraph` (CUDA Graphs)
 
 ## Installation (`uv`)
 
@@ -38,7 +38,7 @@ PETSC_DIR=/path/to/petsc PETSC_ARCH=arch-linux-c-opt \
   uv pip install --no-build-isolation --no-binary=petsc4py "petsc4py==<PETSC_VERSION>"
 ```
 
-On HPC clusters using environment modules (flat prefix PETSc without `PETSC_ARCH`), make sure the module's `libstdc++.so.6` precedes `/lib64` in `LD_LIBRARY_PATH`, and optionally set `CUFC_CACHE_DIR` to fast project/scratch storage so NVRTC cubins and auto-tune results persist across jobs.
+On HPC clusters using environment modules (flat prefix PETSc without `PETSC_ARCH`), make sure the module's `libstdc++.so.6` precedes `/lib64` in `LD_LIBRARY_PATH`, and optionally set `CUFEM_CACHE_DIR` to fast project/scratch storage so NVRTC cubins and auto-tune results persist across jobs.
 
 ## Quickstart
 
@@ -47,8 +47,8 @@ On HPC clusters using environment modules (flat prefix PETSc without `PETSC_ARCH
 ```python
 import basix.ufl
 import ufl
-from cufc import MeshGPU, autotune_form, compile_form
-from cufc.petsc import CufcMatShell
+from cufem import MeshGPU, autotune_form, compile_form
+from cufem.petsc import MatShell
 
 domain = ufl.Mesh(basix.ufl.element("Lagrange", "quadrilateral", 1, shape=(2,)))
 V = ufl.FunctionSpace(domain, basix.ufl.element("Lagrange", "quadrilateral", 2))
@@ -68,17 +68,17 @@ with MeshGPU(coords, coord_dofmap, test_dofmap, num_dofs=n_dofs) as mesh:
     print(tuned.summary())
 
     # Wrap directly as a GPU-resident PETSc MatShell (VECCUDA)
-    with CufcMatShell(a, mesh) as shell:
+    with MatShell(a, mesh) as shell:
         A = shell.mat  # Ready for PETSc KSP + PCJACOBI / Chebyshev / PCMG
 ```
 
-### 2. GPU-Resident Implicit Time Stepping (`CufcTSProblem`)
+### 2. GPU-Resident Implicit Time Stepping (`TSProblem`)
 
 ```python
-from cufc.petsc import CufcTSProblem
+from cufem.petsc import TSProblem
 
 # Define DAE residual F(t, u, u_dot; v) = 0 in UFL
-with CufcTSProblem(
+with TSProblem(
     ifunction_form,
     u,
     u_dot,
