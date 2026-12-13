@@ -13,11 +13,13 @@ from cufc.jit.introspection import _import_cuda_core
 from cufc.jit.nvrtc_backend import CompileOptions, compile_cuda_kernel, to_device
 from cufc.optimize.strategy import DofmapLayout
 from cufc.petsc.block_jacobi import CufcBlockJacobiPC
+from cufc.petsc.matshell import _operator_total_flops
 from cufc.petsc.vec_interop import (
     _import_petsc,
     create_cuda_vec,
     get_petsc_stream,
     petsc_scalar_type,
+    petsc_vec_buffer,
     validate_cuda_vec,
 )
 from cufc.runtime.mesh_gpu import MeshGPU
@@ -147,13 +149,12 @@ class CufcSNESProblem:
         self._u_jac_vec.set(0.0)
 
         self._d_g_bc: Any | None = None
+        self._d_g_bc_compact: Any | None = None
+        self._bc_res_g: Any = np.uint64(0)
         if g_bc is not None:
-            self._d_g_bc = to_device(
-                np.asarray(g_bc, dtype=mesh.dtype),
-                device=mesh.device,
-                stream=self._stream,
-            )
-            self._owned_buffers.append(self._d_g_bc)
+            self.update_g_bc(g_bc, sync=False)
+        elif mesh.d_bc_values is not None:
+            self._bc_res_g = mesh.d_bc_values
 
         self._res_coeff_bufs: dict[int, Any] = {}
         self._jac_coeff_bufs: dict[int, Any] = {}
@@ -237,16 +238,15 @@ class CufcSNESProblem:
         self._bound_res: BoundOperator | None = None
         self._bound_jac: BoundOperator | None = None
         self._bound_diag: BoundOperator | None = None
-        self._res_flops = mesh.num_cells * self.residual_op.ir.flops_per_cell
-        self._jac_flops = mesh.num_cells * self.jac_action_op.ir.flops_per_cell
-        self._diag_flops = mesh.num_cells * self.jac_diag_op.ir.flops_per_cell
+        self._res_flops = _operator_total_flops(self.residual_op, mesh)
+        self._jac_flops = _operator_total_flops(self.jac_action_op, mesh)
+        self._diag_flops = _operator_total_flops(self.jac_diag_op, mesh)
         self._bc_res_cfg = (
             self._bc_res_kernel.get_launch_config((n + 255) // 256, 256)
             if mesh.d_bc_mask is not None
             else None
         )
         self._bc_res_n = np.int32(n)
-        self._bc_res_g: Any = self._d_g_bc if self._d_g_bc is not None else np.uint64(0)
         self._block_jacobi_pc: CufcBlockJacobiPC | None = None
         self._destroyed = False
 
@@ -341,6 +341,81 @@ class CufcSNESProblem:
         return create_cuda_vec(
             self.mesh.total_dofs, comm=self.comm, block_size=self.mesh.block_size
         )
+
+    def _ensure_owned_g_bc(self) -> Any:
+        if self._d_g_bc is None:
+            self._d_g_bc = self.mesh.device.allocate(
+                self.mesh.total_dofs * self.mesh.dtype.itemsize, stream=self._stream
+            )
+            self._d_g_bc.fill(0, stream=self._stream)
+            self._owned_buffers.append(self._d_g_bc)
+        self._bc_res_g = self._d_g_bc
+        return self._d_g_bc
+
+    def update_g_bc(self, g_bc: npt.NDArray[Any], *, sync: bool = True) -> None:
+        """Update Dirichlet BC values ``g`` on GPU (compact or full length)."""
+        arr = np.ascontiguousarray(g_bc, dtype=self.mesh.dtype).ravel()
+        dst = self._ensure_owned_g_bc()
+        cc = _import_cuda_core()
+        if arr.size == self.mesh.total_dofs:
+            hbuf = cc.Buffer.from_handle(arr.ctypes.data, arr.nbytes, owner=arr)
+            dst.copy_from(hbuf, stream=self._stream)
+        elif arr.size == self.mesh.num_bc_dofs and self.mesh.d_bc_indices is not None:
+            if self._d_g_bc_compact is None:
+                self._d_g_bc_compact = self.mesh.device.allocate(
+                    self.mesh.num_bc_dofs * self.mesh.dtype.itemsize, stream=self._stream
+                )
+                self._owned_buffers.append(self._d_g_bc_compact)
+            hbuf = cc.Buffer.from_handle(arr.ctypes.data, arr.nbytes, owner=arr)
+            self._d_g_bc_compact.copy_from(hbuf, stream=self._stream)
+            ker = self.mesh._get_bc_value_kernel("scatter")
+            grid = (self.mesh.num_bc_dofs + 255) // 256
+            ker.launch(
+                self._stream,
+                grid,
+                256,
+                np.int32(self.mesh.num_bc_dofs),
+                self.mesh.d_bc_indices,
+                self._d_g_bc_compact,
+                dst,
+            )
+        else:
+            raise ValueError(
+                f"g_bc length {arr.size} must match num_bc_dofs={self.mesh.num_bc_dofs} "
+                f"or total_dofs={self.mesh.total_dofs}."
+            )
+        if sync:
+            self._stream.sync()
+
+    def update_g_bc_device(self, d_g_bc: Any, *, compact: bool = False) -> None:
+        """Update Dirichlet BC values GPU-to-GPU (zero host sync)."""
+        dst = self._ensure_owned_g_bc()
+        if compact:
+            if self.mesh.d_bc_indices is None or self.mesh.num_bc_dofs == 0:
+                raise ValueError("Compact update_g_bc_device requires bc_dofs on MeshGPU.")
+            ker = self.mesh._get_bc_value_kernel("scatter")
+            grid = (self.mesh.num_bc_dofs + 255) // 256
+            ker.launch(
+                self._stream,
+                grid,
+                256,
+                np.int32(self.mesh.num_bc_dofs),
+                self.mesh.d_bc_indices,
+                d_g_bc,
+                dst,
+            )
+        else:
+            dst.copy_from(d_g_bc, stream=self._stream)
+
+    def apply_bc_to_vec(self, u_vec: Any) -> None:
+        """Enforce ``u[bc] = g[bc]`` in-place on a PETSc ``VECCUDA`` vector."""
+        if self.mesh.d_bc_mask is None:
+            return
+        vals = self._d_g_bc if self._d_g_bc is not None else self.mesh.d_bc_values
+        if vals is None:
+            return
+        with petsc_vec_buffer(u_vec, "rw") as d_u:
+            self.mesh.apply_bc_values(d_u, d_values=vals, stream=self._stream)
 
     def get_coefficient_buffer(self, orig_idx: int) -> Any:
         """Return the persistent GPU ``Buffer`` backing auxiliary coefficient ``orig_idx``."""

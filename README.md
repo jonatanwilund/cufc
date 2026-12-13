@@ -4,18 +4,18 @@
 
 ## Key Features
 
-- **Register-Aware UFL → CUDA Compilation**: Lowers UFL forms (linear `action`, `adjoint`, `residual`, `diagonal`, `block_diagonal`, rank-0 `scalar` functionals with GPU block reductions, exact `ufl.derivative` Jacobians, and multi-integral `dx` + `ds` + `dS` forms) into fused, self-contained CUDA C++ kernels with `0 B` register spills.
+- **Register-Aware UFL → CUDA Compilation**: Lowers UFL forms (linear `action`, `adjoint`, `residual`, `diagonal`, `block_diagonal`, rank-0 `scalar` functionals with GPU block reductions, exact `ufl.derivative` Jacobians, and multi-integral / subdomain-tagged `dx(tag)` + `ds(tag)` + `dS(tag)` forms) into fused, self-contained CUDA C++ kernels with `0 B` register spills.
 - **Multi-Strategy Code Generation**:
   - **Tensor-product cells (`quadrilateral`, `hexahedron`)**: Two-way sum factorization (`BLOCK_3D_SUMFACT`, `BLOCK_2D_ZSWEEP_SUMFACT` for $p=1\dots 7$ with bank-conflict padding and collocated GLL fast paths) **and** direct low-order kernels (`ONE_THREAD_PER_CELL`, sub-warp `WARP_PER_CELL`) automatically compared by an occupancy-, FLOP-, and barrier-aware cost model.
   - **Simplices (`triangle`, `tetrahedron`)**: Coalesced SoA `ONE_THREAD_PER_CELL`, sub-warp cooperative `WARP_PER_CELL` (`__syncwarp()`), and `BLOCK_PER_CELL_SIMPLEX`.
   - **Facet integrals (`ds`, `dS`)**: Weak boundary conditions, Lax–Friedrichs / slip-wall fluxes, and interior-penalty DG forms, including diagonal and $b \times b$ block-diagonal extraction.
 - **Empirical GPU Auto-Tuning & Disk Caching**: `autotune_form()` (and `CufcTSProblem(..., autotune=True)`) compiles and benchmarks eligible strategies and launch bounds on the target GPU, rejects spilling kernels, and caches the winning cubin + config on disk (`CUFC_CACHE_DIR`, default `~/.cache/cufc`).
 - **Full GPU-Resident PETSc Stack (`cufc.petsc`)**:
-  - `CufcMatShell` (linear `KSP` matvec, transpose, diagonal)
-  - `CufcSNESProblem` (nonlinear Newton–Krylov `SNES`)
-  - `CufcTSProblem` (implicit & IMEX time integration via PETSc `TS`: `bdf`, `cn`, `beuler`, `rosw`, `arkimex`, `dirk`)
+  - `CufcMatShell` (linear `KSP` matvec, transpose, diagonal, GPU inhomogeneous `lift_rhs`)
+  - `CufcSNESProblem` (nonlinear Newton–Krylov `SNES` with dynamic GPU BC updates)
+  - `CufcTSProblem` (implicit & IMEX PETSc `TS`: `bdf`, `cn`, `beuler`, `rosw`, `arkimex`, `dirk`, plus 100% GPU-resident time-dependent Dirichlet BCs via `bc_updater` / `g_bc_fn`)
   - `CufcBlockJacobiPC` (coupled nodal $b \times b$ block-diagonal preconditioner)
-  - `CufcBlockMatShell` (mixed-space `MatNest` / `PCFIELDSPLIT`)
+  - `CufcBlockMatShell` (mixed-space `MatNest` / `PCFIELDSPLIT` with GPU `lift_rhs`)
   - `CufcPMultigrid` (matrix-free $p$-multigrid with GPU prolongation/restriction)
   - `DistributedCufcMatShell` (multi-GPU MPI ghost-scatter overlap) & `CapturedOperatorGraph` (CUDA Graphs)
 

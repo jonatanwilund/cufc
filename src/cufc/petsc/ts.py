@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import itertools
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -15,33 +15,20 @@ from cufc.jit.introspection import _import_cuda_core
 from cufc.jit.nvrtc_backend import CompileOptions, compile_cuda_kernel, to_device
 from cufc.optimize.strategy import DofmapLayout
 from cufc.petsc.block_jacobi import CufcBlockJacobiPC
+from cufc.petsc.matshell import _operator_total_flops
 from cufc.petsc.snes import _SNES_BC_RESIDUAL_KERNEL
 from cufc.petsc.vec_interop import (
     _import_petsc,
     create_cuda_vec,
     get_petsc_stream,
     petsc_scalar_type,
+    petsc_vec_buffer,
     validate_cuda_vec,
 )
 from cufc.runtime.mesh_gpu import MeshGPU
 from cufc.runtime.operator import BoundOperator, MatrixFreeOperator, compile_form
 
 _TS_PREFIX_COUNTER = itertools.count(1)
-
-
-def _operator_total_flops(op: MatrixFreeOperator, mesh: MeshGPU) -> int:
-    """Sum analytical FLOPs across primary and facet extra stages of a compiled operator."""
-    total = 0
-    for sub in (op, *op.extra_operators):
-        itype = sub.ir.integral_type
-        if itype == "exterior_facet":
-            n_ent = mesh.num_exterior_facets
-        elif itype == "interior_facet":
-            n_ent = mesh.num_interior_facets
-        else:
-            n_ent = mesh.num_cells
-        total += n_ent * sub.ir.flops_per_cell
-    return total
 
 
 class _ConstantTable:
@@ -188,6 +175,8 @@ class CufcTSProblem:
         time_constant: ufl.Constant | None = None,
         comm: Any | None = None,
         g_bc: npt.NDArray[Any] | None = None,
+        g_bc_fn: Callable[[float], npt.NDArray[Any]] | None = None,
+        bc_updater: Callable[[float, Any, Any], None] | None = None,
         coeff_arrays: Mapping[int | ufl.Coefficient, npt.NDArray[Any]] | None = None,
         coeff_dofmaps: Mapping[int | ufl.Coefficient, npt.NDArray[np.integer[Any]]] | None = None,
         constants: Mapping[ufl.Constant, float] | Sequence[float] | npt.NDArray[Any] | None = None,
@@ -419,13 +408,19 @@ class CufcTSProblem:
         self._udot_jac_vec.set(0.0)
 
         self._d_g_bc: Any | None = None
+        self._d_g_bc_compact: Any | None = None
+        self._bc_res_g: Any = np.uint64(0)
+        self._g_bc_fn = g_bc_fn
+        self._bc_updater = bc_updater
+        self._last_bc_t: float | None = None
+        if g_bc_fn is not None and bc_updater is not None:
+            raise ValueError("Provide either `g_bc_fn` or `bc_updater`, not both.")
         if g_bc is not None:
-            self._d_g_bc = to_device(
-                np.asarray(g_bc, dtype=mesh.dtype),
-                device=mesh.device,
-                stream=self._stream,
-            )
-            self._owned_buffers.append(self._d_g_bc)
+            self.update_g_bc(g_bc, sync=False)
+        elif g_bc_fn is not None or bc_updater is not None:
+            self._ensure_owned_g_bc()
+        elif mesh.d_bc_values is not None:
+            self._bc_res_g = mesh.d_bc_values
 
         # BC residual helper kernel (f[bc] = u[bc] - g[bc])
         ctype = "float" if scalar_type == "float32" else "double"
@@ -442,7 +437,6 @@ class CufcTSProblem:
             else None
         )
         self._bc_res_n = np.int32(n)
-        self._bc_res_g: Any = self._d_g_bc if self._d_g_bc is not None else np.uint64(0)
 
         # Build PETSc shifted IJacobian MATPYTHON (VECCUDA)
         self._jac_ctx = _TSJacContext(self)
@@ -572,6 +566,92 @@ class CufcTSProblem:
         return create_cuda_vec(
             self.mesh.total_dofs, comm=self.comm, block_size=self.mesh.block_size
         )
+
+    def _ensure_owned_g_bc(self) -> Any:
+        if self._d_g_bc is None:
+            self._d_g_bc = self.mesh.device.allocate(
+                self.mesh.total_dofs * self.mesh.dtype.itemsize, stream=self._stream
+            )
+            self._d_g_bc.fill(0, stream=self._stream)
+            self._owned_buffers.append(self._d_g_bc)
+        self._bc_res_g = self._d_g_bc
+        return self._d_g_bc
+
+    def update_g_bc(self, g_bc: npt.NDArray[Any], *, sync: bool = True) -> None:
+        """Update Dirichlet BC values ``g`` on GPU (compact or full length)."""
+        arr = np.ascontiguousarray(g_bc, dtype=self.mesh.dtype).ravel()
+        dst = self._ensure_owned_g_bc()
+        cc = _import_cuda_core()
+        if arr.size == self.mesh.total_dofs:
+            hbuf = cc.Buffer.from_handle(arr.ctypes.data, arr.nbytes, owner=arr)
+            dst.copy_from(hbuf, stream=self._stream)
+        elif arr.size == self.mesh.num_bc_dofs and self.mesh.d_bc_indices is not None:
+            if self._d_g_bc_compact is None:
+                self._d_g_bc_compact = self.mesh.device.allocate(
+                    self.mesh.num_bc_dofs * self.mesh.dtype.itemsize, stream=self._stream
+                )
+                self._owned_buffers.append(self._d_g_bc_compact)
+            hbuf = cc.Buffer.from_handle(arr.ctypes.data, arr.nbytes, owner=arr)
+            self._d_g_bc_compact.copy_from(hbuf, stream=self._stream)
+            ker = self.mesh._get_bc_value_kernel("scatter")
+            grid = (self.mesh.num_bc_dofs + 255) // 256
+            ker.launch(
+                self._stream,
+                grid,
+                256,
+                np.int32(self.mesh.num_bc_dofs),
+                self.mesh.d_bc_indices,
+                self._d_g_bc_compact,
+                dst,
+            )
+        else:
+            raise ValueError(
+                f"g_bc length {arr.size} must match num_bc_dofs={self.mesh.num_bc_dofs} "
+                f"or total_dofs={self.mesh.total_dofs}."
+            )
+        if sync:
+            self._stream.sync()
+
+    def update_g_bc_device(self, d_g_bc: Any, *, compact: bool = False) -> None:
+        """Update Dirichlet BC values GPU-to-GPU (zero host sync)."""
+        dst = self._ensure_owned_g_bc()
+        if compact:
+            if self.mesh.d_bc_indices is None or self.mesh.num_bc_dofs == 0:
+                raise ValueError("Compact update_g_bc_device requires bc_dofs on MeshGPU.")
+            ker = self.mesh._get_bc_value_kernel("scatter")
+            grid = (self.mesh.num_bc_dofs + 255) // 256
+            ker.launch(
+                self._stream,
+                grid,
+                256,
+                np.int32(self.mesh.num_bc_dofs),
+                self.mesh.d_bc_indices,
+                d_g_bc,
+                dst,
+            )
+        else:
+            dst.copy_from(d_g_bc, stream=self._stream)
+
+    def apply_bc_to_vec(self, u_vec: Any, *, t: float | None = None) -> None:
+        """Enforce ``u[bc] = g[bc]`` in-place on a PETSc ``VECCUDA`` vector."""
+        if self.mesh.d_bc_mask is None:
+            return
+        if t is not None:
+            self._refresh_time_bc(float(t))
+        vals = self._d_g_bc if self._d_g_bc is not None else self.mesh.d_bc_values
+        if vals is None:
+            return
+        with petsc_vec_buffer(u_vec, "rw") as d_u:
+            self.mesh.apply_bc_values(d_u, d_values=vals, stream=self._stream)
+
+    def _refresh_time_bc(self, t: float) -> None:
+        if self._bc_updater is not None:
+            if self._last_bc_t != t:
+                self._bc_updater(t, self._d_g_bc, self._stream)
+                self._last_bc_t = t
+        elif self._g_bc_fn is not None and self._last_bc_t != t:
+            self.update_g_bc(self._g_bc_fn(t), sync=False)
+            self._last_bc_t = t
 
     def attach_block_jacobi(self, pc: Any) -> CufcBlockJacobiPC:
         """Lazily compile & attach a GPU Point-Block Jacobi PC for the shifted IJacobian."""
@@ -729,6 +809,8 @@ class CufcTSProblem:
         validate_cuda_vec(f_vec)
         if self.time_constant is not None:
             self._const_table.set_value(self.time_constant, float(t))
+        if self._bc_res_cfg is not None:
+            self._refresh_time_bc(float(t))
 
         bound = self._get_bound_ifunc()
         hu = u_vec.getCUDAHandle("r")

@@ -40,7 +40,8 @@ User UFL Form (a(u, v), F(u; v), F(t, u, u_dot; v), or J(u)) + MeshGPU
        rejects register spills, and caches the measured winner per (form, sm_arch, dtype)
   │
   ▼  Stage 6: Runtime & PETSc GPU-Resident Solvers (cufc.runtime / cufc.petsc)
-     • MeshGPU holds layout-matched SoA/AoS dofmaps, coords, exterior/interior facets, BC mask
+     • MeshGPU holds layout-matched SoA/AoS dofmaps, coords, exterior/interior facets,
+       subdomain-tagged entity sets (dx/ds/dS), and Dirichlet BC masks/values
      • BoundOperator pre-packs CUDA launch args for minimal Python dispatch overhead
      • CapturedOperatorGraph records multi-stage operators as CUDA Graphs
      • Zero-copy VECCUDA wrappers: CufcMatShell (KSP), CufcSNESProblem (SNES),
@@ -129,8 +130,9 @@ cufc/
 
 ## 4. Implementation Status & Future Extensions
 
-### Implemented (Verified with 230 Tests + `compute-sanitizer`)
-- Cell (`dx`), exterior facet (`ds`), and interior facet (`dS`) integrals on `interval`, `triangle`, `quadrilateral`, `tetrahedron`, `hexahedron` (FP64 & FP32, affine and curved/non-affine geometry), including rank-0 `mode="scalar"` functionals (`op.scalar_numpy(...)`, `BoundOperator`, `autotune_form`) with built-in GPU block reductions.
+### Implemented (Verified with 244 Tests + `compute-sanitizer`)
+- Cell (`dx`), exterior facet (`ds`), and interior facet (`dS`) integrals — including DOLFINx-compatible additive subdomain tags `dx(tag)`, `ds(tag)`, `dS(tag)` and tuple tags — on `interval`, `triangle`, `quadrilateral`, `tetrahedron`, `hexahedron` (FP64 & FP32, affine and curved/non-affine geometry), including rank-0 `mode="scalar"` functionals (`op.scalar_numpy(...)`, `BoundOperator`, `autotune_form`) with built-in GPU block reductions.
+- Unified GPU Dirichlet BC storage (`MeshGPU(..., bc_dofs=..., bc_values=...)`, compact or full) with zero-host-sync `set_bc_values_device` / `apply_bc_values`, `CufcMatShell.lift_rhs`, `CufcBlockMatShell.lift_rhs`, `CufcSNESProblem.update_g_bc`, and 100% GPU-resident time-dependent BCs (`bc_updater` / `g_bc_fn`) in `CufcTSProblem`.
 - Two-way sum factorization for $p = 1 \dots 7$ (2D quads & 3D hexes, GL & collocated GLL), plus direct 1-thread/cell and sub-warp cooperative execution on all cell types.
 - Register-budget scheduler with rematerialization, `cuFuncGetAttribute` introspection, CUDA-event roofline telemetry (`benchmark_operator`), and persistent multi-strategy `autotune_form()`.
 - Full GPU-resident PETSc stack: `CufcMatShell`, `CufcSNESProblem`, `CufcTSProblem` (with `autotune=True`), `CufcBlockJacobiPC`, `CufcBlockMatShell`, `CufcPMultigrid`, `DistributedCufcMatShell`, and `CapturedOperatorGraph`.

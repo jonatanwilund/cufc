@@ -108,15 +108,25 @@ def _emit_constant_tables(
 
 def _kernel_signature_params(ir: KernelIR, scalar_type: ScalarTypeName) -> list[str]:
     ctype = cpp_scalar_type(scalar_type)
-    params = [
-        "int num_cells",
-        "const int* __restrict__ test_dofmap",
-        "const int* __restrict__ coord_dofmap",
-        f"const {ctype}* __restrict__ coords",
-        f"{ctype}* __restrict__ y",
-        "const unsigned char* __restrict__ y_bc_mask",
-        "const unsigned char* __restrict__ x_bc_mask",
-    ]
+    params: list[str] = []
+    if ir.subdomain_id != "everywhere":
+        params.extend(
+            [
+                "int num_active_cells",
+                "const int* __restrict__ active_cells",
+            ]
+        )
+    params.extend(
+        [
+            "int num_cells",
+            "const int* __restrict__ test_dofmap",
+            "const int* __restrict__ coord_dofmap",
+            f"const {ctype}* __restrict__ coords",
+            f"{ctype}* __restrict__ y",
+            "const unsigned char* __restrict__ y_bc_mask",
+            "const unsigned char* __restrict__ x_bc_mask",
+        ]
+    )
     for ce in ir.coeff_evals:
         params.append(f"const int* __restrict__ coeff_dofmap_{ce.coeff_index}")
         params.append(f"const {ctype}* __restrict__ coeff_vec_{ce.coeff_index}")
@@ -147,28 +157,49 @@ def _emit_one_thread_per_cell(
 
     threads = threads_override if threads_override is not None else plan.threads_per_block
     min_blocks = min_blocks_override if min_blocks_override is not None else plan.min_blocks_per_sm
+    is_tagged = ir.subdomain_id != "everywhere"
     params = ",\n    ".join(_kernel_signature_params(ir, scalar_type))
     lines: list[str] = [
         f'extern "C" __global__ void __launch_bounds__({threads}, {min_blocks})',
         f"{ir.name}(",
         f"    {params}",
         ") {",
-        "    const int cell = blockIdx.x * blockDim.x + threadIdx.x;",
     ]
+    if is_tagged:
+        lines.append("    const int idx = blockIdx.x * blockDim.x + threadIdx.x;")
+    else:
+        lines.append("    const int cell = blockIdx.x * blockDim.x + threadIdx.x;")
+
     if is_scalar:
         _, smem_red_scalars = emit_block_reduce_sum_helper(scalar_type, threads)
         lines.extend(
             [
                 f"    __shared__ {ctype} s_red[{smem_red_scalars}];",
                 f"    {ctype} scalar_acc = {zero};",
-                "    if (cell < num_cells) {",
             ]
         )
+        if is_tagged:
+            lines.extend(
+                [
+                    "    if (idx < num_active_cells) {",
+                    "        const int cell = active_cells[idx];",
+                ]
+            )
+        else:
+            lines.append("    if (cell < num_cells) {")
         b = "        "
     else:
+        if is_tagged:
+            lines.extend(
+                [
+                    "    if (idx >= num_active_cells) return;",
+                    "    const int cell = active_cells[idx];",
+                ]
+            )
+        else:
+            lines.append("    if (cell >= num_cells) return;")
         lines.extend(
             [
-                "    if (cell >= num_cells) return;",
                 "    const bool has_y_bc = (y_bc_mask != nullptr);",
                 "    const bool has_x_bc = (x_bc_mask != nullptr);",
             ]
@@ -450,25 +481,49 @@ def _emit_cooperative_cell_kernel(
         lines.append(f"    __shared__ {ctype} s_red[{smem_red_scalars}];")
         lines.append(f"    {ctype} scalar_acc = {zero};")
 
+    is_tagged = ir.subdomain_id != "everywhere"
     if cpb > 1:
-        lines.extend(
-            [
-                "    const int tid = threadIdx.x;",
-                "    const int local_cell = threadIdx.y;",
-                f"    const int cell = blockIdx.x * {cpb} + local_cell;",
-                "    const bool active = (cell < num_cells);",
-                f"    {ctype}* s_cell = smem + local_cell * {cell_smem_scalars};",
-            ]
-        )
+        if is_tagged:
+            lines.extend(
+                [
+                    "    const int tid = threadIdx.x;",
+                    "    const int local_cell = threadIdx.y;",
+                    f"    const int cidx = blockIdx.x * {cpb} + local_cell;",
+                    "    const bool active = (cidx < num_active_cells);",
+                    "    const int cell = active ? active_cells[cidx] : 0;",
+                    f"    {ctype}* s_cell = smem + local_cell * {cell_smem_scalars};",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "    const int tid = threadIdx.x;",
+                    "    const int local_cell = threadIdx.y;",
+                    f"    const int cell = blockIdx.x * {cpb} + local_cell;",
+                    "    const bool active = (cell < num_cells);",
+                    f"    {ctype}* s_cell = smem + local_cell * {cell_smem_scalars};",
+                ]
+            )
     else:
-        lines.extend(
-            [
-                "    const int tid = threadIdx.x;",
-                "    const int cell = blockIdx.x;",
-                "    const bool active = (cell < num_cells);",
-                f"    {ctype}* s_cell = smem;",
-            ]
-        )
+        if is_tagged:
+            lines.extend(
+                [
+                    "    const int tid = threadIdx.x;",
+                    "    const int cidx = blockIdx.x;",
+                    "    const bool active = (cidx < num_active_cells);",
+                    "    const int cell = active ? active_cells[cidx] : 0;",
+                    f"    {ctype}* s_cell = smem;",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "    const int tid = threadIdx.x;",
+                    "    const int cell = blockIdx.x;",
+                    "    const bool active = (cell < num_cells);",
+                    f"    {ctype}* s_cell = smem;",
+                ]
+            )
 
     lines.append("    const bool has_y_bc = (y_bc_mask != nullptr);")
     lines.append("    const bool has_x_bc = (x_bc_mask != nullptr);")
@@ -803,6 +858,33 @@ cufc_apply_bc_block_diagonal_eye(
         if (bc_mask[i * b + c]) {{
             d_blocks[(i * b + c) * b + c] = {one};
         }}
+    }}
+}}
+
+extern "C" __global__ void __launch_bounds__(256)
+cufc_scatter_bc_values(
+    int n_bc,
+    const int* __restrict__ bc_indices,
+    const {ctype}* __restrict__ compact_vals,
+    {ctype}* __restrict__ full_vals
+) {{
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < n_bc) {{
+        full_vals[bc_indices[k]] = compact_vals[k];
+    }}
+}}
+
+extern "C" __global__ void __launch_bounds__(256)
+cufc_apply_bc_values(
+    int n_bc,
+    const int* __restrict__ bc_indices,
+    const {ctype}* __restrict__ full_vals,
+    {ctype}* __restrict__ u
+) {{
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < n_bc) {{
+        const int dof = bc_indices[k];
+        u[dof] = full_vals[dof];
     }}
 }}
 """.lstrip()

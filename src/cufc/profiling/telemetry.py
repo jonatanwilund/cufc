@@ -187,8 +187,14 @@ def benchmark_operator(
 
         median_s = max(median_us * 1e-6, 1e-12)
         gdofs_per_sec = mesh.total_dofs / (median_s * 1e9)
-        achieved_gflops = (mesh.num_cells * op.ir.flops_per_cell) / (median_s * 1e9)
-        achieved_bw = (mesh.num_cells * op.ir.min_bytes_per_cell) / (median_s * 1e9)
+        total_flops = 0
+        total_bytes = 0
+        for sub in (op, *op.extra_operators):
+            n_ent = sum(n for n, _ in sub._resolve_entity_batches(mesh))
+            total_flops += n_ent * sub.ir.flops_per_cell
+            total_bytes += n_ent * sub.ir.min_bytes_per_cell
+        achieved_gflops = total_flops / (median_s * 1e9)
+        achieved_bw = total_bytes / (median_s * 1e9)
         peak_bw = dev_info.peak_memory_bandwidth_gbs
         bw_eff = (100.0 * achieved_bw / peak_bw) if peak_bw > 0.0 else 0.0
 

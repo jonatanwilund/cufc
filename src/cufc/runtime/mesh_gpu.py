@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
 import numpy.typing as npt
 
 from cufc.codegen.cuda_emitter import ScalarTypeName
+from cufc.codegen.kernel_simplex import generate_bc_identity_source
 from cufc.jit.introspection import _import_cuda_core
-from cufc.jit.nvrtc_backend import to_device
+from cufc.jit.nvrtc_backend import compile_cuda_kernel, to_device
 from cufc.optimize.strategy import DofmapLayout
 
 
@@ -34,6 +36,7 @@ class MeshGPU:
         num_dofs: int | None = None,
         block_size: int = 1,
         bc_dofs: npt.NDArray[np.integer[Any]] | None = None,
+        bc_values: npt.NDArray[Any] | None = None,
         scalar_type: ScalarTypeName = "float64",
         device_id: int = 0,
     ) -> None:
@@ -88,11 +91,33 @@ class MeshGPU:
         self.d_interior_facets: Any | None = None
         self._d_interior_qmaps: dict[int, Any] = {}
 
+        # Optional subdomain-tagged cell, exterior facet, and interior facet entity lists
+        self._cell_subdomains: dict[int, tuple[int, Any | None]] = {}
+        self._exterior_facet_subdomains: dict[int, tuple[int, Any | None]] = {}
+        self._interior_facet_subdomains: dict[
+            int, tuple[int, Any | None, npt.NDArray[np.int32]]
+        ] = {}
+        self._d_interior_subdomain_qmaps: dict[tuple[int, int], Any] = {}
+
+        self._host_bc_dofs: npt.NDArray[np.int32] | None = None
+        self.num_bc_dofs: int = 0
+        self.d_bc_indices: Any | None = None
         self.d_bc_mask: Any | None = None
+        self.d_bc_values: Any | None = None
+        self._d_bc_compact: Any | None = None
+        self._bc_scatter_kernel: Any | None = None
+        self._bc_apply_kernel: Any | None = None
         if bc_dofs is not None and len(bc_dofs) > 0:
+            bc_idx = np.ascontiguousarray(bc_dofs, dtype=np.int32).ravel()
+            self._host_bc_dofs = bc_idx
+            self.num_bc_dofs = int(bc_idx.size)
+            self.d_bc_indices = to_device(bc_idx, device=self.device, stream=self.stream)
             mask = np.zeros(self.total_dofs, dtype=np.uint8)
-            mask[np.asarray(bc_dofs, dtype=np.int64)] = 1
+            mask[bc_idx.astype(np.int64)] = 1
             self.d_bc_mask = to_device(mask, device=self.device, stream=self.stream)
+
+        if bc_values is not None:
+            self.set_bc_values(bc_values)
 
         self.stream.sync()
         self._closed = False
@@ -179,29 +204,289 @@ class MeshGPU:
         )
         self.stream.sync()
 
-    def get_interior_facet_qmap(self, facet_coord_table: Any) -> Any:
+    def _get_bc_value_kernel(self, kind: str) -> Any:
+        src = generate_bc_identity_source(self.scalar_type)
+        if kind == "scatter":
+            if self._bc_scatter_kernel is None:
+                self._bc_scatter_kernel = compile_cuda_kernel(
+                    src,
+                    "cufc_scatter_bc_values",
+                    device_id=self.device_id,
+                    block_size=256,
+                    warn_on_spills=False,
+                )
+            return self._bc_scatter_kernel
+        if self._bc_apply_kernel is None:
+            self._bc_apply_kernel = compile_cuda_kernel(
+                src,
+                "cufc_apply_bc_values",
+                device_id=self.device_id,
+                block_size=256,
+                warn_on_spills=False,
+            )
+        return self._bc_apply_kernel
+
+    def set_bc_values(
+        self,
+        values: npt.NDArray[Any],
+        *,
+        stream: Any | None = None,
+    ) -> None:
+        """Upload Dirichlet BC values to GPU (compact ``(num_bc_dofs,)`` or full length)."""
+        if self.d_bc_mask is None or self.d_bc_indices is None or self.num_bc_dofs == 0:
+            raise ValueError("Cannot set bc_values on a MeshGPU without bc_dofs.")
+        arr = np.ascontiguousarray(values, dtype=self.dtype).ravel()
+        active_stream = stream if stream is not None else self.stream
+        cc = _import_cuda_core()
+
+        if self.d_bc_values is None:
+            self.d_bc_values = self.device.allocate(
+                self.total_dofs * self.dtype.itemsize, stream=active_stream
+            )
+            self.d_bc_values.fill(0, stream=active_stream)
+
+        if arr.size == self.total_dofs:
+            hbuf = cc.Buffer.from_handle(arr.ctypes.data, arr.nbytes, owner=arr)
+            self.d_bc_values.copy_from(hbuf, stream=active_stream)
+        elif arr.size == self.num_bc_dofs:
+            if self._d_bc_compact is None:
+                self._d_bc_compact = self.device.allocate(
+                    self.num_bc_dofs * self.dtype.itemsize, stream=active_stream
+                )
+            hbuf = cc.Buffer.from_handle(arr.ctypes.data, arr.nbytes, owner=arr)
+            self._d_bc_compact.copy_from(hbuf, stream=active_stream)
+            ker = self._get_bc_value_kernel("scatter")
+            grid = (self.num_bc_dofs + 255) // 256
+            ker.launch(
+                active_stream,
+                grid,
+                256,
+                np.int32(self.num_bc_dofs),
+                self.d_bc_indices,
+                self._d_bc_compact,
+                self.d_bc_values,
+            )
+        else:
+            raise ValueError(
+                f"bc_values length {arr.size} must match either num_bc_dofs={self.num_bc_dofs} "
+                f"or total_dofs={self.total_dofs}."
+            )
+        if stream is None:
+            active_stream.sync()
+
+    def set_bc_values_device(
+        self,
+        d_values: Any,
+        *,
+        compact: bool = False,
+        stream: Any | None = None,
+    ) -> None:
+        """Update ``d_bc_values`` directly on GPU (zero host synchronization)."""
+        if self.d_bc_mask is None or self.d_bc_indices is None or self.num_bc_dofs == 0:
+            raise ValueError("Cannot set bc_values on a MeshGPU without bc_dofs.")
+        active_stream = stream if stream is not None else self.stream
+        if self.d_bc_values is None:
+            self.d_bc_values = self.device.allocate(
+                self.total_dofs * self.dtype.itemsize, stream=active_stream
+            )
+            self.d_bc_values.fill(0, stream=active_stream)
+
+        if compact:
+            ker = self._get_bc_value_kernel("scatter")
+            grid = (self.num_bc_dofs + 255) // 256
+            ker.launch(
+                active_stream,
+                grid,
+                256,
+                np.int32(self.num_bc_dofs),
+                self.d_bc_indices,
+                d_values,
+                self.d_bc_values,
+            )
+        else:
+            self.d_bc_values.copy_from(d_values, stream=active_stream)
+
+    def apply_bc_values(
+        self,
+        d_u: Any,
+        *,
+        d_values: Any | None = None,
+        stream: Any | None = None,
+    ) -> None:
+        """Set ``d_u[bc] = vals[bc]`` in-place on GPU using ``O(num_bc_dofs)`` threads."""
+        if self.d_bc_indices is None or self.num_bc_dofs == 0:
+            return
+        vals = d_values if d_values is not None else self.d_bc_values
+        if vals is None:
+            raise ValueError("No bc_values available; call set_bc_values() or pass d_values.")
+        active_stream = stream if stream is not None else self.stream
+        ker = self._get_bc_value_kernel("apply")
+        grid = (self.num_bc_dofs + 255) // 256
+        ker.launch(
+            active_stream,
+            grid,
+            256,
+            np.int32(self.num_bc_dofs),
+            self.d_bc_indices,
+            vals,
+            d_u,
+        )
+
+    def set_cell_subdomain(self, tag: int, cells: npt.NDArray[np.integer[Any]]) -> None:
+        """Register cell indices (1D ``int32``) for subdomain integral ``dx(tag)``."""
+        arr = np.ascontiguousarray(cells, dtype=np.int32).ravel()
+        if arr.size > 0 and (int(arr.min()) < 0 or int(arr.max()) >= self.num_cells):
+            raise ValueError(
+                f"Cell subdomain {tag} has out-of-range indices for num_cells={self.num_cells}."
+            )
+        prev = self._cell_subdomains.pop(int(tag), None)
+        if prev is not None and prev[1] is not None:
+            prev[1].close()
+        buf = to_device(arr, device=self.device, stream=self.stream) if arr.size > 0 else None
+        self._cell_subdomains[int(tag)] = (int(arr.size), buf)
+        self.stream.sync()
+
+    def set_cell_subdomains(
+        self, subdomains: Mapping[int, npt.NDArray[np.integer[Any]]]
+    ) -> None:
+        """Register multiple tagged cell subdomains at once."""
+        for tag, cells in subdomains.items():
+            self.set_cell_subdomain(int(tag), cells)
+
+    def get_cell_subdomain(self, tag: int) -> tuple[int, Any | None]:
+        """Return ``(num_cells, d_cell_indices)`` for cell subdomain ``tag``."""
+        key = int(tag)
+        if key not in self._cell_subdomains:
+            raise ValueError(
+                f"Cell subdomain tag {key} is not registered on MeshGPU. "
+                f"Call mesh.set_cell_subdomain({key}, cells)."
+            )
+        return self._cell_subdomains[key]
+
+    def set_exterior_facet_subdomain(
+        self, tag: int, facets: npt.NDArray[np.integer[Any]]
+    ) -> None:
+        """Register exterior facets of shape ``(N, 2)`` ``(cell, local_facet)`` for ``ds(tag)``."""
+        arr = np.ascontiguousarray(facets, dtype=np.int32)
+        if arr.size == 0:
+            arr = np.empty((0, 2), dtype=np.int32)
+        if arr.ndim != 2 or arr.shape[1] != 2:
+            raise ValueError(
+                f"Exterior facet subdomain {tag} must have shape (N, 2), got {arr.shape}."
+            )
+        prev = self._exterior_facet_subdomains.pop(int(tag), None)
+        if prev is not None and prev[1] is not None:
+            prev[1].close()
+        n_ent = int(arr.shape[0])
+        buf = to_device(arr, device=self.device, stream=self.stream) if n_ent > 0 else None
+        self._exterior_facet_subdomains[int(tag)] = (n_ent, buf)
+        self.stream.sync()
+
+    def set_exterior_facet_subdomains(
+        self, subdomains: Mapping[int, npt.NDArray[np.integer[Any]]]
+    ) -> None:
+        """Register multiple tagged exterior facet subdomains at once."""
+        for tag, facets in subdomains.items():
+            self.set_exterior_facet_subdomain(int(tag), facets)
+
+    def get_exterior_facet_subdomain(self, tag: int) -> tuple[int, Any | None]:
+        """Return ``(num_facets, d_facets)`` for exterior facet subdomain ``tag``."""
+        key = int(tag)
+        if key not in self._exterior_facet_subdomains:
+            raise ValueError(
+                f"Exterior facet subdomain tag {key} is not registered on MeshGPU. "
+                f"Call mesh.set_exterior_facet_subdomain({key}, facets)."
+            )
+        return self._exterior_facet_subdomains[key]
+
+    def set_interior_facet_subdomain(
+        self, tag: int, facets: npt.NDArray[np.integer[Any]]
+    ) -> None:
+        """Register interior facets of shape ``(N, 4)`` for ``dS(tag)``."""
+        arr = np.ascontiguousarray(facets, dtype=np.int32)
+        if arr.size == 0:
+            arr = np.empty((0, 4), dtype=np.int32)
+        if arr.ndim != 2 or arr.shape[1] != 4:
+            raise ValueError(
+                f"Interior facet subdomain {tag} must have shape (N, 4), got {arr.shape}."
+            )
+        key = int(tag)
+        prev = self._interior_facet_subdomains.pop(key, None)
+        if prev is not None and prev[1] is not None:
+            prev[1].close()
+        stale_qkeys = [qk for qk in self._d_interior_subdomain_qmaps if qk[0] == key]
+        for qk in stale_qkeys:
+            self._d_interior_subdomain_qmaps.pop(qk).close()
+        n_ent = int(arr.shape[0])
+        buf = to_device(arr, device=self.device, stream=self.stream) if n_ent > 0 else None
+        self._interior_facet_subdomains[key] = (n_ent, buf, arr)
+        self.stream.sync()
+
+    def set_interior_facet_subdomains(
+        self, subdomains: Mapping[int, npt.NDArray[np.integer[Any]]]
+    ) -> None:
+        """Register multiple tagged interior facet subdomains at once."""
+        for tag, facets in subdomains.items():
+            self.set_interior_facet_subdomain(int(tag), facets)
+
+    def get_interior_facet_subdomain(self, tag: int) -> tuple[int, Any | None]:
+        """Return ``(num_facets, d_facets)`` for interior facet subdomain ``tag``."""
+        key = int(tag)
+        if key not in self._interior_facet_subdomains:
+            raise ValueError(
+                f"Interior facet subdomain tag {key} is not registered on MeshGPU. "
+                f"Call mesh.set_interior_facet_subdomain({key}, facets)."
+            )
+        n_ent, buf, _ = self._interior_facet_subdomains[key]
+        return n_ent, buf
+
+    def _compute_interior_qmap(
+        self, facets_arr: npt.NDArray[np.int32], facet_coord_table: Any
+    ) -> Any:
+        n_qf = int(facet_coord_table.values.shape[1])
+        phi = facet_coord_table.values  # (n_facets, n_qf, n_coord)
+        n_facets = int(facets_arr.shape[0])
+        qmap = np.empty((n_facets, n_qf), dtype=np.int32)
+        coords64 = np.asarray(self._host_coords, dtype=np.float64)
+        for fid in range(n_facets):
+            cp, lfp, cm, lfm = facets_arr[fid]
+            xp = phi[lfp] @ coords64[self._host_coord_dofmap[cp]]  # (n_qf, gdim)
+            xm = phi[lfm] @ coords64[self._host_coord_dofmap[cm]]  # (n_qf, gdim)
+            dists = np.linalg.norm(xp[:, None, :] - xm[None, :, :], axis=-1)
+            qmap[fid] = np.argmin(dists, axis=1).astype(np.int32)
+        buf = to_device(qmap, device=self.device, stream=self.stream)
+        self.stream.sync()
+        return buf
+
+    def get_interior_facet_qmap(
+        self, facet_coord_table: Any, *, tag: int | None = None
+    ) -> Any:
         """Return (and cache) GPU ``q_map_minus`` aligning '-' qpoints to '+' physical points."""
         n_qf = int(facet_coord_table.values.shape[1])
+        if tag is not None:
+            tkey = int(tag)
+            qkey = (tkey, n_qf)
+            if qkey in self._d_interior_subdomain_qmaps:
+                return self._d_interior_subdomain_qmaps[qkey]
+            if tkey not in self._interior_facet_subdomains:
+                raise ValueError(
+                    f"Interior facet subdomain tag {tkey} is not registered on MeshGPU; "
+                    f"call set_interior_facet_subdomain({tkey}, facets)."
+                )
+            n_ent, _, facets_arr = self._interior_facet_subdomains[tkey]
+            if n_ent == 0:
+                raise ValueError(f"Interior facet subdomain tag {tkey} is empty.")
+            buf = self._compute_interior_qmap(facets_arr, facet_coord_table)
+            self._d_interior_subdomain_qmaps[qkey] = buf
+            return buf
+
         if n_qf in self._d_interior_qmaps:
             return self._d_interior_qmaps[n_qf]
         if self._host_interior_facets is None or self.num_interior_facets == 0:
             raise ValueError(
                 "No interior facets registered on MeshGPU; call set_interior_facets()."
             )
-
-        phi = facet_coord_table.values  # (n_facets, n_qf, n_coord)
-        qmap = np.empty((self.num_interior_facets, n_qf), dtype=np.int32)
-        coords64 = np.asarray(self._host_coords, dtype=np.float64)
-        for fid in range(self.num_interior_facets):
-            cp, lfp, cm, lfm = self._host_interior_facets[fid]
-            xp = phi[lfp] @ coords64[self._host_coord_dofmap[cp]]  # (n_qf, gdim)
-            xm = phi[lfm] @ coords64[self._host_coord_dofmap[cm]]  # (n_qf, gdim)
-            # Match each '+' physical quadrature point to its nearest '-' physical point
-            dists = np.linalg.norm(xp[:, None, :] - xm[None, :, :], axis=-1)
-            qmap[fid] = np.argmin(dists, axis=1).astype(np.int32)
-
-        buf = to_device(qmap, device=self.device, stream=self.stream)
-        self.stream.sync()
+        buf = self._compute_interior_qmap(self._host_interior_facets, facet_coord_table)
         self._d_interior_qmaps[n_qf] = buf
         return buf
 
@@ -210,13 +495,30 @@ class MeshGPU:
         if self._closed:
             return
         self.d_coords.close()
+        if self.d_bc_indices is not None:
+            self.d_bc_indices.close()
         if self.d_bc_mask is not None:
             self.d_bc_mask.close()
+        if self.d_bc_values is not None:
+            self.d_bc_values.close()
+        if self._d_bc_compact is not None:
+            self._d_bc_compact.close()
         if self.d_exterior_facets is not None:
             self.d_exterior_facets.close()
         if self.d_interior_facets is not None:
             self.d_interior_facets.close()
         for qbuf in self._d_interior_qmaps.values():
+            qbuf.close()
+        for _, buf in self._cell_subdomains.values():
+            if buf is not None:
+                buf.close()
+        for _, buf in self._exterior_facet_subdomains.values():
+            if buf is not None:
+                buf.close()
+        for _, buf, _ in self._interior_facet_subdomains.values():
+            if buf is not None:
+                buf.close()
+        for qbuf in self._d_interior_subdomain_qmaps.values():
             qbuf.close()
         for buf in self._d_coord_dofmaps.values():
             buf.close()

@@ -13,6 +13,7 @@ from ufl.algorithms.formdata import FormData
 FormMode = Literal[
     "action", "residual", "diagonal", "block_diagonal", "adjoint_action", "scalar", "raw"
 ]
+SubdomainId = Literal["everywhere"] | tuple[int, ...]
 
 _CELL_NAME_TO_BASIX: dict[str, basix.CellType] = {
     "interval": basix.CellType.interval,
@@ -115,12 +116,28 @@ class IntegralSpec:
     """Preprocessed specification of a single UFL integral ready for IR lowering."""
 
     integral_type: str
-    subdomain_id: int | str
+    subdomain_id: SubdomainId
     integrand: Any
     estimated_degree: int
     quadrature_degree: int
     quadrature_rule: str
     metadata: dict[str, Any]
+
+
+def _normalize_subdomain_id(raw: Any) -> SubdomainId:
+    """Normalize a UFL subdomain ID to ``'everywhere'`` or a sorted ``tuple[int, ...]``."""
+    if raw in ("everywhere", "otherwise"):
+        return "everywhere"
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return (int(raw),)
+    if isinstance(raw, tuple):
+        if raw in (("everywhere",), ("otherwise",)):
+            return "everywhere"
+        if raw and all(isinstance(x, int) and not isinstance(x, bool) for x in raw):
+            return tuple(sorted({int(x) for x in raw}))
+    raise ValueError(
+        f"Unsupported UFL subdomain_id: {raw!r}. Expected 'everywhere' or integer tag(s)."
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,7 +257,7 @@ def analyze_form(
         do_apply_default_restrictions=True,
         do_apply_restrictions=True,
         do_estimate_degrees=True,
-        do_append_everywhere_integrals=True,
+        do_append_everywhere_integrals=False,
         do_replace_functions=False,
         complex_mode=complex_mode,
     )
@@ -286,7 +303,7 @@ def analyze_form(
             integral_specs.append(
                 IntegralSpec(
                     integral_type=str(idata.integral_type),
-                    subdomain_id=integral.subdomain_id(),
+                    subdomain_id=_normalize_subdomain_id(integral.subdomain_id()),
                     integrand=integral.integrand(),
                     estimated_degree=est_deg,
                     quadrature_degree=q_deg,

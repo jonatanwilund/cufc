@@ -32,15 +32,25 @@ def _emit_int_constant_array(name: str, arr: npt.NDArray[np.int32], per_line: in
 
 def _kernel_signature_params(ir: KernelIR, scalar_type: ScalarTypeName) -> list[str]:
     ctype = cpp_scalar_type(scalar_type)
-    params = [
-        "int num_cells",
-        "const int* __restrict__ test_dofmap",
-        "const int* __restrict__ coord_dofmap",
-        f"const {ctype}* __restrict__ coords",
-        f"{ctype}* __restrict__ y",
-        "const unsigned char* __restrict__ y_bc_mask",
-        "const unsigned char* __restrict__ x_bc_mask",
-    ]
+    params: list[str] = []
+    if ir.subdomain_id != "everywhere":
+        params.extend(
+            [
+                "int num_active_cells",
+                "const int* __restrict__ active_cells",
+            ]
+        )
+    params.extend(
+        [
+            "int num_cells",
+            "const int* __restrict__ test_dofmap",
+            "const int* __restrict__ coord_dofmap",
+            f"const {ctype}* __restrict__ coords",
+            f"{ctype}* __restrict__ y",
+            "const unsigned char* __restrict__ y_bc_mask",
+            "const unsigned char* __restrict__ x_bc_mask",
+        ]
+    )
     for ce in ir.coeff_evals:
         params.append(f"const int* __restrict__ coeff_dofmap_{ce.coeff_index}")
         params.append(f"const {ctype}* __restrict__ coeff_vec_{ce.coeff_index}")
@@ -346,6 +356,7 @@ def _emit_2d_quad_kernel(
     total_smem_scalars = cpb * cell_scalars
     threads_per_block = M * M * cpb
 
+    is_tagged = ir.subdomain_id != "everywhere"
     params = ",\n    ".join(_kernel_signature_params(ir, scalar_type))
     lines: list[str] = [
         f'extern "C" __global__ void __launch_bounds__({threads_per_block}, {min_blocks})',
@@ -356,15 +367,32 @@ def _emit_2d_quad_kernel(
         "    const int tx = threadIdx.x;",
         "    const int ty = threadIdx.y;",
         "    const int local_cell = threadIdx.z;",
-        f"    const int cell = blockIdx.x * {cpb} + local_cell;",
-        "    const bool active = (cell < num_cells);",
-        "    const bool has_y_bc = (y_bc_mask != nullptr);",
-        "    const bool has_x_bc = (x_bc_mask != nullptr);",
-        f"    {ctype}* s_cell = smem + local_cell * {cell_scalars};",
-        f"    {ctype}* s_w0 = s_cell + {coord_scalars};",
-        f"    {ctype}* s_w1 = s_w0 + {slice_scalars};",
-        f"    {ctype}* s_w2 = s_w1 + {slice_scalars};",
     ]
+    if is_tagged:
+        lines.extend(
+            [
+                f"    const int cidx = blockIdx.x * {cpb} + local_cell;",
+                "    const bool active = (cidx < num_active_cells);",
+                "    const int cell = active ? active_cells[cidx] : 0;",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                f"    const int cell = blockIdx.x * {cpb} + local_cell;",
+                "    const bool active = (cell < num_cells);",
+            ]
+        )
+    lines.extend(
+        [
+            "    const bool has_y_bc = (y_bc_mask != nullptr);",
+            "    const bool has_x_bc = (x_bc_mask != nullptr);",
+            f"    {ctype}* s_cell = smem + local_cell * {cell_scalars};",
+            f"    {ctype}* s_w0 = s_cell + {coord_scalars};",
+            f"    {ctype}* s_w1 = s_w0 + {slice_scalars};",
+            f"    {ctype}* s_w2 = s_w1 + {slice_scalars};",
+        ]
+    )
 
     # Cooperative load of vertex/coord nodes into s_coords in TP order
     if needs_geom:
@@ -819,6 +847,7 @@ def _emit_3d_hex_kernel(
     total_smem_scalars = cpb * cell_scalars
     threads_per_block = M * M * cpb
 
+    is_tagged = ir.subdomain_id != "everywhere"
     params = ",\n    ".join(_kernel_signature_params(ir, scalar_type))
     lines: list[str] = [
         f'extern "C" __global__ void __launch_bounds__({threads_per_block}, {min_blocks})',
@@ -829,15 +858,32 @@ def _emit_3d_hex_kernel(
         "    const int tx = threadIdx.x;",
         "    const int ty = threadIdx.y;",
         "    const int local_cell = threadIdx.z;",
-        f"    const int cell = blockIdx.x * {cpb} + local_cell;",
-        "    const bool active = (cell < num_cells);",
-        "    const bool has_y_bc = (y_bc_mask != nullptr);",
-        "    const bool has_x_bc = (x_bc_mask != nullptr);",
-        f"    {ctype}* s_cell = smem + local_cell * {cell_scalars};",
-        f"    {ctype}* s_2d_0 = s_cell + {s2d_0_off};",
-        f"    {ctype}* s_2d_1 = s_cell + {s2d_1_off};",
-        f"    {ctype}* s_2d_2 = s_cell + {s2d_2_off};",
     ]
+    if is_tagged:
+        lines.extend(
+            [
+                f"    const int cidx = blockIdx.x * {cpb} + local_cell;",
+                "    const bool active = (cidx < num_active_cells);",
+                "    const int cell = active ? active_cells[cidx] : 0;",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                f"    const int cell = blockIdx.x * {cpb} + local_cell;",
+                "    const bool active = (cell < num_cells);",
+            ]
+        )
+    lines.extend(
+        [
+            "    const bool has_y_bc = (y_bc_mask != nullptr);",
+            "    const bool has_x_bc = (x_bc_mask != nullptr);",
+            f"    {ctype}* s_cell = smem + local_cell * {cell_scalars};",
+            f"    {ctype}* s_2d_0 = s_cell + {s2d_0_off};",
+            f"    {ctype}* s_2d_1 = s_cell + {s2d_1_off};",
+            f"    {ctype}* s_2d_2 = s_cell + {s2d_2_off};",
+        ]
+    )
 
     # Cooperative load of 3D coordinates into s_coords in TP order
     if needs_geom:

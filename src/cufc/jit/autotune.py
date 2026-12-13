@@ -96,6 +96,7 @@ def _compute_tune_key(
         {
             "name": ir.name,
             "integral_type": ir.integral_type,
+            "subdomain_id": ir.subdomain_id,
             "mode": ir.mode,
             "cell_type": ir.cell_type.name,
             "degree": 0 if ir.test_table is None else ir.test_table.degree,

@@ -17,7 +17,7 @@ from cufc.frontend.basix_tables import (
     tabulate_element,
     tabulate_element_on_facets,
 )
-from cufc.frontend.ufl_analysis import FormMode, FormSpec
+from cufc.frontend.ufl_analysis import FormMode, FormSpec, SubdomainId
 from cufc.ir.diagonal import DiagonalTermSpec, extract_diagonal_terms
 from cufc.ir.graph import (
     DependencyKind,
@@ -104,6 +104,7 @@ class KernelIR:
     flops_per_cell: int
     min_bytes_per_cell: int
     scalar_root: int | None = None
+    subdomain_id: SubdomainId = "everywhere"
     facet_quadrature: FacetQuadratureRule | None = None
     facet_test_table: FacetElementTable | None = None
     facet_coord_table: FacetElementTable | None = None
@@ -360,9 +361,14 @@ def lower_integral_to_ir(
         if integral.integral_type == "cell"
         else f"_{integral.integral_type}"
     )
+    sd_tag = (
+        ""
+        if integral.subdomain_id == "everywhere"
+        else "_sd" + "_".join(str(t) for t in integral.subdomain_id)
+    )
     deg_tag = f"q{quad.degree}" if test_table is None else f"p{test_table.degree}"
     kernel_name = (
-        name or f"cufc_{form_spec.mode}{type_tag}_{form_spec.cell_name}_{deg_tag}"
+        name or f"cufc_{form_spec.mode}{type_tag}{sd_tag}_{form_spec.cell_name}_{deg_tag}"
     )
 
     return KernelIR(
@@ -384,6 +390,7 @@ def lower_integral_to_ir(
         flops_per_cell=flops_per_cell,
         min_bytes_per_cell=min_bytes_per_cell,
         scalar_root=scalar_root,
+        subdomain_id=integral.subdomain_id,
         facet_quadrature=facet_quad,
         facet_test_table=facet_test_table,
         facet_coord_table=facet_coord_table,

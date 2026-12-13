@@ -51,6 +51,14 @@ cufc_apply_rhs_bc_lift(
 """.lstrip()
 
 
+def _operator_total_flops(op: MatrixFreeOperator, mesh: MeshGPU) -> int:
+    total = 0
+    for sub in (op, *op.extra_operators):
+        n_ent = sum(n for n, _ in sub._resolve_entity_batches(mesh))
+        total += n_ent * sub.ir.flops_per_cell
+    return total
+
+
 class _MatPythonContext:
     """PETSc MATPYTHON context delegating matrix operations to ``CufcMatShell``."""
 
@@ -168,7 +176,7 @@ class CufcMatShell:
 
         self._extract_bc_kernel: Any | None = None
         self._rhs_lift_kernel: Any | None = None
-        self._action_flops = self.mesh.num_cells * self.action_op.ir.flops_per_cell
+        self._action_flops = _operator_total_flops(self.action_op, self.mesh)
         self._destroyed = False
 
     def attach_block_jacobi(self, pc: Any) -> CufcBlockJacobiPC:
@@ -343,7 +351,7 @@ class CufcMatShell:
                 constants_buffer=self._constants_buffer,
                 zero_output=True,
             )
-        PETSc.Log.logFlops(self.mesh.num_cells * self.adjoint_op.ir.flops_per_cell)
+        PETSc.Log.logFlops(_operator_total_flops(self.adjoint_op, self.mesh))
 
     def _get_diagonal(self, d: Any) -> None:
         PETSc = _import_petsc()
@@ -371,17 +379,16 @@ class CufcMatShell:
             self._bound_diag.launch(self._stream, y_ptr=int(hd), zero_output=True)
         finally:
             d.restoreCUDAHandle(hd, "w")
-        PETSc.Log.logFlops(self.mesh.num_cells * self.diagonal_op.ir.flops_per_cell)
+        PETSc.Log.logFlops(_operator_total_flops(self.diagonal_op, self.mesh))
 
-    def lift_rhs(self, b: Any, g: Any) -> None:
-        """Apply inhomogeneous Dirichlet lifting ``b <- b - A_raw * g_bc; b[bc] = g[bc]`` on GPU.
-
-        Computes the matrix-free action on the boundary values ``g_bc`` strictly on the GPU
-        without assembling any matrix or copying vectors to the CPU.
-        """
+    def apply_bc_to_vec(self, u: Any) -> None:
+        """Enforce ``u[bc] = mesh.d_bc_values[bc]`` in-place on a PETSc ``VECCUDA`` vector."""
         if self.mesh.d_bc_mask is None:
             return
+        with petsc_vec_buffer(u, "rw") as d_u:
+            self.mesh.apply_bc_values(d_u, stream=self._stream)
 
+    def _ensure_lift_kernels(self) -> None:
         if self._extract_bc_kernel is None or self._rhs_lift_kernel is None:
             ctype = "float" if self.scalar_type == "float32" else "double"
             src = _BC_LIFT_HELPERS.format(ctype=ctype)
@@ -400,13 +407,18 @@ class CufcMatShell:
                 warn_on_spills=False,
             )
 
+    def _lift_rhs_with_device_g(self, b: Any, d_g: Any) -> None:
+        self._ensure_lift_kernels()
+        assert self._extract_bc_kernel is not None
+        assert self._rhs_lift_kernel is not None
+
         n = self.mesh.total_dofs
         grid = (n + 255) // 256
         nbytes = n * self.mesh.dtype.itemsize
         d_g_bc = self.mesh.device.allocate(nbytes, stream=self._stream)
         d_ag_bc = self.mesh.device.allocate(nbytes, stream=self._stream)
         try:
-            with petsc_vec_buffer(g, "r") as d_g, petsc_vec_buffer(b, "rw") as d_b:
+            with petsc_vec_buffer(b, "rw") as d_b:
                 # 1. Build g_bc (zero on interior, g on BC DOFs)
                 self._extract_bc_kernel.launch(
                     self._stream, grid, 256, np.int32(n), self.mesh.d_bc_mask, d_g, d_g_bc
@@ -441,6 +453,66 @@ class CufcMatShell:
         finally:
             d_g_bc.close()
             d_ag_bc.close()
+
+    def lift_rhs(self, b: Any, g: Any | None = None) -> None:
+        """Apply inhomogeneous Dirichlet lifting ``b <- b - A_raw * g_bc; b[bc] = g[bc]`` on GPU.
+
+        ``g`` may be:
+          - ``None``: uses ``self.mesh.d_bc_values`` directly (zero allocation),
+          - a NumPy array of length ``mesh.num_bc_dofs`` (compact) or ``mesh.total_dofs``,
+          - a PETSc ``VECCUDA`` vector of length ``mesh.total_dofs``.
+        """
+        if self.mesh.d_bc_mask is None:
+            return
+
+        if g is None:
+            if self.mesh.d_bc_values is None:
+                raise ValueError(
+                    "lift_rhs(b) with g=None requires mesh.d_bc_values; "
+                    "pass `bc_values` to MeshGPU or call mesh.set_bc_values()."
+                )
+            self._lift_rhs_with_device_g(b, self.mesh.d_bc_values)
+            return
+
+        if isinstance(g, np.ndarray):
+            arr = np.ascontiguousarray(g, dtype=self.mesh.dtype).ravel()
+            if arr.size == self.mesh.total_dofs:
+                d_g_tmp = to_device(arr, device=self.mesh.device, stream=self._stream)
+                try:
+                    self._lift_rhs_with_device_g(b, d_g_tmp)
+                finally:
+                    d_g_tmp.close()
+                return
+            if arr.size == self.mesh.num_bc_dofs and self.mesh.d_bc_indices is not None:
+                d_c = to_device(arr, device=self.mesh.device, stream=self._stream)
+                d_g_tmp = self.mesh.device.allocate(
+                    self.mesh.total_dofs * self.mesh.dtype.itemsize, stream=self._stream
+                )
+                try:
+                    d_g_tmp.fill(0, stream=self._stream)
+                    ker = self.mesh._get_bc_value_kernel("scatter")
+                    grid = (self.mesh.num_bc_dofs + 255) // 256
+                    ker.launch(
+                        self._stream,
+                        grid,
+                        256,
+                        np.int32(self.mesh.num_bc_dofs),
+                        self.mesh.d_bc_indices,
+                        d_c,
+                        d_g_tmp,
+                    )
+                    self._lift_rhs_with_device_g(b, d_g_tmp)
+                finally:
+                    d_c.close()
+                    d_g_tmp.close()
+                return
+            raise ValueError(
+                f"g array length {arr.size} must match num_bc_dofs={self.mesh.num_bc_dofs} "
+                f"or total_dofs={self.mesh.total_dofs}."
+            )
+
+        with petsc_vec_buffer(g, "r") as d_g:
+            self._lift_rhs_with_device_g(b, d_g)
 
     def destroy(self) -> None:
         """Destroy the PETSc Mat and release any owned auxiliary GPU buffers."""

@@ -109,7 +109,60 @@ class MatrixFreeOperator:
             )
         return self._bc_identity_kernel
 
-    def _build_kernel_args(
+    def _resolve_entity_batches(self, mesh: MeshGPU) -> list[tuple[int, list[Any]]]:
+        """Return ``[(n_entities, prefix_kernel_args), ...]`` for this integral's subdomain(s)."""
+        sd = self.ir.subdomain_id
+        itype = self.ir.integral_type
+        batches: list[tuple[int, list[Any]]] = []
+
+        if itype == "exterior_facet":
+            if sd == "everywhere":
+                if mesh.d_exterior_facets is not None and mesh.num_exterior_facets > 0:
+                    batches.append(
+                        (
+                            mesh.num_exterior_facets,
+                            [np.int32(mesh.num_exterior_facets), mesh.d_exterior_facets],
+                        )
+                    )
+            else:
+                for tag in sd:
+                    n_ent, d_buf = mesh.get_exterior_facet_subdomain(tag)
+                    if n_ent > 0 and d_buf is not None:
+                        batches.append((n_ent, [np.int32(n_ent), d_buf]))
+        elif itype == "interior_facet":
+            assert self.ir.facet_coord_table is not None
+            if sd == "everywhere":
+                if mesh.d_interior_facets is not None and mesh.num_interior_facets > 0:
+                    batches.append(
+                        (
+                            mesh.num_interior_facets,
+                            [
+                                np.int32(mesh.num_interior_facets),
+                                mesh.d_interior_facets,
+                                mesh.get_interior_facet_qmap(self.ir.facet_coord_table),
+                            ],
+                        )
+                    )
+            else:
+                for tag in sd:
+                    n_ent, d_buf = mesh.get_interior_facet_subdomain(tag)
+                    if n_ent > 0 and d_buf is not None:
+                        qmap = mesh.get_interior_facet_qmap(self.ir.facet_coord_table, tag=tag)
+                        batches.append((n_ent, [np.int32(n_ent), d_buf, qmap]))
+        else:
+            if sd == "everywhere":
+                if mesh.num_cells > 0:
+                    batches.append((mesh.num_cells, [np.int32(mesh.num_cells)]))
+            else:
+                for tag in sd:
+                    n_ent, d_buf = mesh.get_cell_subdomain(tag)
+                    if n_ent > 0 and d_buf is not None:
+                        batches.append(
+                            (n_ent, [np.int32(n_ent), d_buf, np.int32(mesh.num_cells)])
+                        )
+        return batches
+
+    def _build_kernel_args_tail(
         self,
         mesh: MeshGPU,
         d_y: Any,
@@ -138,44 +191,15 @@ class MatrixFreeOperator:
                 x_bc_arg = mesh.d_bc_mask
             else:
                 x_bc_arg = np.uint64(0)
-        if self.ir.integral_type == "exterior_facet":
-            if mesh.d_exterior_facets is None or mesh.num_exterior_facets == 0:
-                return []
-            args: list[Any] = [
-                np.int32(mesh.num_exterior_facets),
-                mesh.d_exterior_facets,
-                mesh.get_test_dofmap(layout),
-                mesh.get_coord_dofmap(layout),
-                mesh.d_coords,
-                d_y,
-                y_bc_arg,
-                x_bc_arg,
-            ]
-        elif self.ir.integral_type == "interior_facet":
-            if mesh.d_interior_facets is None or mesh.num_interior_facets == 0:
-                return []
-            assert self.ir.facet_coord_table is not None
-            args = [
-                np.int32(mesh.num_interior_facets),
-                mesh.d_interior_facets,
-                mesh.get_interior_facet_qmap(self.ir.facet_coord_table),
-                mesh.get_test_dofmap(layout),
-                mesh.get_coord_dofmap(layout),
-                mesh.d_coords,
-                d_y,
-                y_bc_arg,
-                x_bc_arg,
-            ]
-        else:
-            args = [
-                np.int32(mesh.num_cells),
-                mesh.get_test_dofmap(layout),
-                mesh.get_coord_dofmap(layout),
-                mesh.d_coords,
-                d_y,
-                y_bc_arg,
-                x_bc_arg,
-            ]
+
+        args: list[Any] = [
+            mesh.get_test_dofmap(layout),
+            mesh.get_coord_dofmap(layout),
+            mesh.d_coords,
+            d_y,
+            y_bc_arg,
+            x_bc_arg,
+        ]
         cbufs = coeff_buffers or {}
         cdms = coeff_dofmaps or {}
         for ce in self.ir.coeff_evals:
@@ -243,25 +267,23 @@ class MatrixFreeOperator:
         if zero_output:
             d_y.fill(0, stream=active_stream)
 
-        args = self._build_kernel_args(
-            mesh,
-            d_y,
-            d_x=d_x,
-            coeff_buffers=coeff_buffers,
-            coeff_dofmaps=coeff_dofmaps,
-            constants_buffer=constants_buffer,
-            trial_mesh=trial_mesh,
-            trial_bc_mask=trial_bc_mask,
-        )
-        if args:
-            if self.ir.integral_type == "exterior_facet":
-                n_entities = mesh.num_exterior_facets
-            elif self.ir.integral_type == "interior_facet":
-                n_entities = mesh.num_interior_facets
-            else:
-                n_entities = mesh.num_cells
-            grid_x = (n_entities + self.cells_per_block - 1) // self.cells_per_block
-            self.compiled.launch(active_stream, (grid_x, 1, 1), self.block_dim, *args)
+        batches = self._resolve_entity_batches(mesh)
+        if batches:
+            tail = self._build_kernel_args_tail(
+                mesh,
+                d_y,
+                d_x=d_x,
+                coeff_buffers=coeff_buffers,
+                coeff_dofmaps=coeff_dofmaps,
+                constants_buffer=constants_buffer,
+                trial_mesh=trial_mesh,
+                trial_bc_mask=trial_bc_mask,
+            )
+            for n_entities, prefix in batches:
+                grid_x = (n_entities + self.cells_per_block - 1) // self.cells_per_block
+                self.compiled.launch(
+                    active_stream, (grid_x, 1, 1), self.block_dim, *prefix, *tail
+                )
 
         for extra_op in self.extra_operators:
             extra_op.apply_device(
@@ -533,19 +555,19 @@ class BoundOperator:
 
         self._stages: list[_BoundStage] = []
         for sub_op in (op, *op.extra_operators):
-            stage = self._build_stage(
-                sub_op,
-                mesh,
-                cbufs=cbufs,
-                cdms=cdms,
-                constants_buffer=constants_buffer,
-                trial_mesh=trial_mesh,
-                trial_bc_mask=trial_bc_mask,
-                dyn_set=dyn_set,
-                placeholder=placeholder,
+            self._stages.extend(
+                self._build_stages(
+                    sub_op,
+                    mesh,
+                    cbufs=cbufs,
+                    cdms=cdms,
+                    constants_buffer=constants_buffer,
+                    trial_mesh=trial_mesh,
+                    trial_bc_mask=trial_bc_mask,
+                    dyn_set=dyn_set,
+                    placeholder=placeholder,
+                )
             )
-            if stage is not None:
-                self._stages.append(stage)
 
         # Pre-bind BC identity helper launches (if mesh has Dirichlet BCs)
         self._bc_cfg: Any = None
@@ -587,7 +609,7 @@ class BoundOperator:
                 self._bc_add_args = [n_arg, mesh.d_bc_mask, placeholder, placeholder]
 
     @staticmethod
-    def _build_stage(
+    def _build_stages(
         sub_op: MatrixFreeOperator,
         mesh: MeshGPU,
         *,
@@ -598,7 +620,11 @@ class BoundOperator:
         trial_bc_mask: Any | None,
         dyn_set: set[int],
         placeholder: Any,
-    ) -> _BoundStage | None:
+    ) -> list[_BoundStage]:
+        batches = sub_op._resolve_entity_batches(mesh)
+        if not batches:
+            return []
+
         layout = sub_op.dofmap_layout
         if sub_op.ir.mode == "scalar":
             y_bc_arg: Any = placeholder
@@ -612,53 +638,17 @@ class BoundOperator:
             else:
                 x_bc_arg = placeholder
 
-        if sub_op.ir.integral_type == "exterior_facet":
-            if mesh.d_exterior_facets is None or mesh.num_exterior_facets == 0:
-                return None
-            n_entities = mesh.num_exterior_facets
-            args: list[Any] = [
-                np.int32(n_entities),
-                mesh.d_exterior_facets,
-                mesh.get_test_dofmap(layout),
-                mesh.get_coord_dofmap(layout),
-                mesh.d_coords,
-                placeholder,  # y_slot
-                y_bc_arg,
-                x_bc_arg,
-            ]
-            y_slot = 5
-        elif sub_op.ir.integral_type == "interior_facet":
-            if mesh.d_interior_facets is None or mesh.num_interior_facets == 0:
-                return None
-            assert sub_op.ir.facet_coord_table is not None
-            n_entities = mesh.num_interior_facets
-            args = [
-                np.int32(n_entities),
-                mesh.d_interior_facets,
-                mesh.get_interior_facet_qmap(sub_op.ir.facet_coord_table),
-                mesh.get_test_dofmap(layout),
-                mesh.get_coord_dofmap(layout),
-                mesh.d_coords,
-                placeholder,  # y_slot
-                y_bc_arg,
-                x_bc_arg,
-            ]
-            y_slot = 6
-        else:
-            n_entities = mesh.num_cells
-            args = [
-                np.int32(n_entities),
-                mesh.get_test_dofmap(layout),
-                mesh.get_coord_dofmap(layout),
-                mesh.d_coords,
-                placeholder,  # y_slot
-                y_bc_arg,
-                x_bc_arg,
-            ]
-            y_slot = 4
+        base_tail: list[Any] = [
+            mesh.get_test_dofmap(layout),
+            mesh.get_coord_dofmap(layout),
+            mesh.d_coords,
+            placeholder,  # y_slot (offset 3 inside tail)
+            y_bc_arg,
+            x_bc_arg,
+        ]
 
-        x_slot: int | None = None
-        coeff_slots: dict[int, int] = {}
+        x_tail_slot: int | None = None
+        coeff_tail_slots: dict[int, int] = {}
         for ce in sub_op.ir.coeff_evals:
             custom_dm = cdms.get(ce.coeff_index)
             if isinstance(custom_dm, dict):
@@ -673,22 +663,22 @@ class BoundOperator:
                         else mesh.get_coeff_dofmap(ce.coeff_index, layout)
                     )
                 )
-                args.append(dm_buf)
-                x_slot = len(args)
-                args.append(placeholder)
+                base_tail.append(dm_buf)
+                x_tail_slot = len(base_tail)
+                base_tail.append(placeholder)
             else:
-                args.append(
+                base_tail.append(
                     custom_dm
                     if custom_dm is not None
                     else mesh.get_coeff_dofmap(ce.coeff_index, layout)
                 )
-                slot = len(args)
+                slot = len(base_tail)
                 if ce.coeff_index in dyn_set:
-                    coeff_slots[ce.coeff_index] = slot
-                    args.append(cbufs.get(ce.coeff_index, placeholder))
+                    coeff_tail_slots[ce.coeff_index] = slot
+                    base_tail.append(cbufs.get(ce.coeff_index, placeholder))
                 elif ce.coeff_index in cbufs:
-                    coeff_slots[ce.coeff_index] = slot
-                    args.append(cbufs[ce.coeff_index])
+                    coeff_tail_slots[ce.coeff_index] = slot
+                    base_tail.append(cbufs[ce.coeff_index])
                 else:
                     raise ValueError(
                         f"Missing device buffer for coefficient index {ce.coeff_index}."
@@ -700,18 +690,25 @@ class BoundOperator:
                     f"Form expects {sub_op.ir.num_constants} constant(s); "
                     "pass `constants_buffer`."
                 )
-            args.append(constants_buffer)
+            base_tail.append(constants_buffer)
 
-        grid_x = (n_entities + sub_op.cells_per_block - 1) // sub_op.cells_per_block
-        cfg = sub_op.compiled.get_launch_config((grid_x, 1, 1), sub_op.block_dim)
-        return _BoundStage(
-            kernel=sub_op.compiled.kernel,
-            config=cfg,
-            args=args,
-            y_slot=y_slot,
-            x_slot=x_slot,
-            coeff_slots=coeff_slots,
-        )
+        stages: list[_BoundStage] = []
+        for n_entities, prefix in batches:
+            plen = len(prefix)
+            args = [*prefix, *base_tail]
+            grid_x = (n_entities + sub_op.cells_per_block - 1) // sub_op.cells_per_block
+            cfg = sub_op.compiled.get_launch_config((grid_x, 1, 1), sub_op.block_dim)
+            stages.append(
+                _BoundStage(
+                    kernel=sub_op.compiled.kernel,
+                    config=cfg,
+                    args=args,
+                    y_slot=plen + 3,
+                    x_slot=(plen + x_tail_slot) if x_tail_slot is not None else None,
+                    coeff_slots={ci: plen + sl for ci, sl in coeff_tail_slots.items()},
+                )
+            )
+        return stages
 
     def launch(
         self,
